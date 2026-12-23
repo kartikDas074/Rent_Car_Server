@@ -13,7 +13,6 @@ const PORT = process.env.PORT;
 
 // Middleware....................................................
 app.use(cors());
-app.use(express.json());
 
 //Authentication Validation************
 
@@ -104,7 +103,37 @@ const requireRole = (...roles) => {
 //Zod Validation *************************************
 const { vehicleSchema } = require("./vehicle.schema");
 
-// Routes
+//Date Parse *****************************************
+const isValidDateOnly = (value) => {
+  if (typeof value !== "string") return false;
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+
+  const date = new Date(`${value}T00:00:00.000Z`);
+
+  return (
+    !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
+  );
+};
+
+const getRentalDays = (startDate, endDate) => {
+  const start = new Date(`${startDate}T00:00:00.000Z`);
+  const end = new Date(`${endDate}T00:00:00.000Z`);
+
+  return Math.round((end - start) / (1000 * 60 * 60 * 24));
+};
+
+const toStripeMinorUnits = (amount) => {
+  const numericAmount = Number(amount);
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) return null;
+
+  const minorUnits = Math.round(numericAmount * 100);
+  return Number.isSafeInteger(minorUnits) ? minorUnits : null;
+};
+
+// Routes------------------------------------
 app.get("/", (req, res) => {
   res.send("Hello World!");
 });
@@ -138,7 +167,759 @@ async function run() {
     const DB = await client.db(process.env.DATABASE);
     const vehicleCollection = DB.collection("vehicle");
     const userCollection = DB.collection("user");
-    // Vehicle  api
+    const bookingCollection = DB.collection("booking");
+
+    const checkoutSessionMatchesBooking = (booking, session) => {
+      const bookingId = booking._id.toString();
+      const expectedAmount = toStripeMinorUnits(booking.totalAmount);
+
+      return (
+        session.id === booking.stripeSessionId &&
+        session.mode === "payment" &&
+        session.client_reference_id === bookingId &&
+        session.metadata?.bookingId === bookingId &&
+        session.metadata?.customerId === booking.customerId &&
+        expectedAmount !== null &&
+        session.amount_total === expectedAmount &&
+        typeof booking.currency === "string" &&
+        session.currency?.toUpperCase() === booking.currency.toUpperCase()
+      );
+    };
+
+    const safeBookingResponse = (booking) => {
+      if (!booking) return booking;
+      const safeBooking = { ...booking };
+      delete safeBooking.customerId;
+      delete safeBooking.holdExpiresAt;
+      delete safeBooking.stripeSessionId;
+      delete safeBooking.stripePaymentIntentId;
+      delete safeBooking.stripeEventIds;
+      if (safeBooking.refund) {
+        safeBooking.refund = { ...safeBooking.refund };
+        delete safeBooking.refund.stripeRefundId;
+      }
+      return safeBooking;
+    };
+
+    const syncVerifiedPayment = async (booking, checkoutSession, eventId) => {
+      const session = client.startSession();
+      let updatedBooking;
+
+      try {
+        await session.withTransaction(async () => {
+          const currentBooking = await bookingCollection.findOne(
+            { _id: booking._id },
+            { session },
+          );
+          if (!currentBooking) {
+            throw new ApiError(404, "Booking not found");
+          }
+
+          if (
+            !checkoutSessionMatchesBooking(currentBooking, checkoutSession) ||
+            checkoutSession.status !== "complete" ||
+            checkoutSession.payment_status !== "paid"
+          ) {
+            throw new ApiError(409, "Checkout Session is not verified for booking");
+          }
+
+          if (
+            currentBooking.paymentStatus === "paid" ||
+            currentBooking.paymentStatus === "refunded" ||
+            currentBooking.paymentStatus === "partially_refunded"
+          ) {
+            updatedBooking = currentBooking;
+            return;
+          }
+
+          const paymentIntentId =
+            typeof checkoutSession.payment_intent === "string"
+              ? checkoutSession.payment_intent
+              : checkoutSession.payment_intent?.id;
+          if (!paymentIntentId) {
+            throw new ApiError(409, "Verified Checkout Session has no PaymentIntent");
+          }
+
+          const eligiblePendingPayment =
+            currentBooking.status === "pending_payment" &&
+            currentBooking.paymentStatus === "unpaid";
+          const latePayment =
+            ["expired", "rejected"].includes(currentBooking.status) &&
+            ["unpaid", "failed"].includes(currentBooking.paymentStatus);
+          if (!eligiblePendingPayment && !latePayment) {
+            updatedBooking = currentBooking;
+            return;
+          }
+
+          if (
+            eventId &&
+            Array.isArray(currentBooking.stripeEventIds) &&
+            currentBooking.stripeEventIds.includes(eventId)
+          ) {
+            updatedBooking = currentBooking;
+            return;
+          }
+
+          const now = new Date();
+          const holdExpiresAt = new Date(currentBooking.holdExpiresAt);
+          const holdExpired =
+            Number.isNaN(holdExpiresAt.getTime()) ||
+            holdExpiresAt.getTime() <= now.getTime();
+
+          const vehicleLock = await vehicleCollection.updateOne(
+            { _id: currentBooking.vehicleId },
+            {
+              $inc: { bookingVersion: 1 },
+              $set: { updatedAt: now },
+            },
+            { session },
+          );
+
+          const conflictingBooking =
+            vehicleLock.matchedCount === 1
+              ? await bookingCollection.findOne(
+                  {
+                    _id: { $ne: currentBooking._id },
+                    vehicleId: currentBooking.vehicleId,
+                    startDate: { $lt: currentBooking.endDate },
+                    endDate: { $gt: currentBooking.startDate },
+                    $or: [
+                      {
+                        status: {
+                          $in: ["confirmed", "pending_owner_approval"],
+                        },
+                      },
+                      {
+                        status: "pending_payment",
+                        holdExpiresAt: { $gt: now },
+                      },
+                    ],
+                  },
+                  { session, projection: { _id: 1 } },
+                )
+              : { _id: null };
+          const refundReviewRequired =
+            latePayment || holdExpired || Boolean(conflictingBooking);
+          const setFields = {
+            status: refundReviewRequired
+              ? "rejected"
+              : "pending_owner_approval",
+            paymentStatus: "paid",
+            paidAt: now,
+            updatedAt: now,
+          };
+
+          if (paymentIntentId) {
+            setFields.stripePaymentIntentId = paymentIntentId;
+          }
+          if (refundReviewRequired) {
+            setFields.paymentReviewStatus = "refund_required";
+          }
+
+          const update = { $set: setFields };
+          if (!refundReviewRequired) {
+            update.$unset = { paymentReviewStatus: "" };
+          }
+          if (eventId) {
+            update.$addToSet = { stripeEventIds: eventId };
+          }
+
+          const updateResult = await bookingCollection.updateOne(
+            {
+              _id: currentBooking._id,
+              customerId: currentBooking.customerId,
+              stripeSessionId: checkoutSession.id,
+              status: currentBooking.status,
+              paymentStatus: currentBooking.paymentStatus,
+              ...(eventId ? { stripeEventIds: { $ne: eventId } } : {}),
+            },
+            update,
+            { session },
+          );
+
+          updatedBooking = await bookingCollection.findOne(
+            { _id: currentBooking._id },
+            { session },
+          );
+
+          if (updateResult.matchedCount !== 1 && !updatedBooking) {
+            throw new ApiError(409, "Booking changed during payment update");
+          }
+        });
+
+        return updatedBooking;
+      } finally {
+        await session.endSession();
+      }
+    };
+
+    const executeRefundAttempt = async (booking, attempt) => {
+      const expectedAmount = toStripeMinorUnits(booking.totalAmount);
+      if (!booking.stripePaymentIntentId || expectedAmount === null) {
+        throw new ApiError(409, "Booking cannot be refunded");
+      }
+
+      const now = new Date();
+      let refund;
+      try {
+        refund = await stripe.refunds.create(
+          {
+            payment_intent: booking.stripePaymentIntentId,
+            metadata: {
+              bookingId: booking._id.toString(),
+              reason: booking.refund?.reason || "owner_rejected",
+              attempt: String(attempt),
+            },
+          },
+          {
+            idempotencyKey: `booking-${booking._id.toString()}-refund-${attempt}`,
+          },
+        );
+      } catch (error) {
+        await bookingCollection.updateOne(
+          {
+            _id: booking._id,
+            "refund.attempt": attempt,
+            "refund.status": "pending",
+            stripePaymentIntentId: booking.stripePaymentIntentId,
+          },
+          {
+            $set: {
+              "refund.status": "failed",
+              "refund.failureReason": String(error.message || "Stripe refund failed").slice(
+                0,
+                300,
+              ),
+              "refund.completedAt": null,
+              paymentReviewStatus: "refund_required",
+              updatedAt: new Date(),
+            },
+          },
+        );
+        const latestBooking = await bookingCollection.findOne({
+          _id: booking._id,
+        });
+        if (
+          latestBooking?.refund?.attempt === attempt &&
+          latestBooking.refund.status === "succeeded" &&
+          latestBooking.paymentStatus === "refunded"
+        ) {
+          return latestBooking;
+        }
+        throw error;
+      }
+
+      const refundStatus =
+        refund.status === "succeeded"
+          ? "succeeded"
+          : refund.status === "pending"
+            ? "pending"
+            : "failed";
+      const refundAmount = Number(refund.amount);
+      const refundCurrency = refund.currency?.toUpperCase();
+      const amountMatches =
+        Number.isSafeInteger(refundAmount) &&
+        refundAmount > 0 &&
+        refundAmount <= expectedAmount &&
+        refundCurrency === booking.currency?.toUpperCase();
+      const setFields = {
+        "refund.stripeRefundId": refund.id,
+        "refund.amount": Number.isSafeInteger(refundAmount)
+          ? refundAmount / 100
+          : 0,
+        "refund.currency": refundCurrency || booking.currency,
+        "refund.status": refundStatus,
+        "refund.completedAt": refundStatus === "succeeded" ? now : null,
+        "refund.failureReason":
+          refundStatus === "failed"
+            ? "Stripe reported a failed refund"
+            : null,
+        updatedAt: now,
+      };
+      if (refundStatus === "failed") {
+        setFields.paymentReviewStatus = "refund_required";
+      }
+      if (refundStatus === "succeeded") {
+        setFields.paymentStatus =
+          amountMatches && refundAmount === expectedAmount
+            ? "refunded"
+            : "partially_refunded";
+        if (!amountMatches || refundAmount !== expectedAmount) {
+          setFields.paymentReviewStatus = "refund_amount_mismatch";
+        } else if (booking.paymentReviewStatus) {
+          setFields.paymentReviewStatus = "resolved";
+        }
+      }
+
+      await bookingCollection.updateOne(
+        {
+          _id: booking._id,
+          "refund.attempt": attempt,
+          "refund.status": "pending",
+          stripePaymentIntentId: booking.stripePaymentIntentId,
+        },
+        { $set: setFields },
+      );
+      const updatedBooking = await bookingCollection.findOne({
+        _id: booking._id,
+      });
+      if (
+        !updatedBooking ||
+        updatedBooking.refund?.attempt !== attempt
+      ) {
+        throw new ApiError(409, "Refund attempt was superseded");
+      }
+      if (
+        updatedBooking.refund?.status === "failed" ||
+        updatedBooking.paymentStatus === "partially_refunded"
+      ) {
+        throw new ApiError(
+          502,
+          "Stripe refund requires administrative review",
+        );
+      }
+      return updatedBooking;
+    };
+
+    app.post(
+      "/api/v1/payments/webhook",
+      express.raw({ type: "application/json" }),
+      async (req, res) => {
+        console.info("[Stripe webhook] Request received");
+
+        if (!process.env.STRIPE_WEBHOOK_SECRET) {
+          console.error("Stripe webhook secret is not configured");
+          return res.status(500).json({ received: false });
+        }
+
+        if (!Buffer.isBuffer(req.body)) {
+          console.error("[Stripe webhook] Raw request body is unavailable");
+          return res.status(500).json({ received: false });
+        }
+
+        let event;
+        try {
+          event = stripe.webhooks.constructEvent(
+            req.body,
+            req.headers["stripe-signature"],
+            process.env.STRIPE_WEBHOOK_SECRET,
+          );
+        } catch (error) {
+          console.error(
+            "[Stripe webhook] Signature verification failed:",
+            error.message,
+          );
+          return res.status(400).send("Invalid webhook signature");
+        }
+
+        console.info("[Stripe webhook] Signature verified", {
+          eventId: event.id,
+          eventType: event.type,
+        });
+
+        const checkoutEvents = new Set([
+          "checkout.session.completed",
+          "checkout.session.async_payment_succeeded",
+          "checkout.session.async_payment_failed",
+          "checkout.session.expired",
+        ]);
+        const refundEvents = new Set([
+          "refund.created",
+          "refund.updated",
+          "refund.failed",
+          "charge.refunded",
+        ]);
+
+        if (!checkoutEvents.has(event.type) && !refundEvents.has(event.type)) {
+          return res.status(200).json({ received: true });
+        }
+
+        try {
+          if (checkoutEvents.has(event.type)) {
+            const eventSession = event.data.object;
+            if (!eventSession?.id) {
+              console.error("[Stripe webhook] Event has no session ID", {
+                eventId: event.id,
+                eventType: event.type,
+              });
+              return res.status(500).json({ received: false });
+            }
+
+            const session = await stripe.checkout.sessions.retrieve(
+              eventSession.id,
+            );
+            const bookingId = session.metadata?.bookingId;
+            if (!ObjectId.isValid(bookingId)) {
+              console.error("[Stripe webhook] Invalid booking metadata", {
+                eventId: event.id,
+                sessionId: session.id,
+                bookingId: bookingId || null,
+              });
+              return res.status(500).json({ received: false });
+            }
+
+            const booking = await bookingCollection.findOne({
+              _id: new ObjectId(bookingId),
+            });
+            console.info("[Stripe webhook] Session and booking lookup", {
+              eventId: event.id,
+              eventType: event.type,
+              sessionId: session.id,
+              bookingId,
+              found: Boolean(booking),
+              paymentStatus: session.payment_status || null,
+            });
+
+            if (!booking) {
+              return res.status(500).json({ received: false });
+            }
+
+            if (booking.stripeSessionId !== session.id) {
+              if (booking.stripeSessionId) {
+                console.warn("[Stripe webhook] Ignoring stale session", {
+                  eventId: event.id,
+                  sessionId: session.id,
+                  bookingId,
+                });
+                return res.status(200).json({ received: true, ignored: true });
+              }
+              return res.status(500).json({ received: false });
+            }
+
+            if (!checkoutSessionMatchesBooking(booking, session)) {
+              console.error("[Stripe webhook] Session verification failed", {
+                eventId: event.id,
+                sessionId: session.id,
+                bookingId,
+                amount: session.amount_total,
+                currency: session.currency,
+              });
+              return res.status(500).json({ received: false });
+            }
+
+            if (
+              Array.isArray(booking.stripeEventIds) &&
+              booking.stripeEventIds.includes(event.id)
+            ) {
+              return res.status(200).json({ received: true, duplicate: true });
+            }
+
+            const isSuccessEvent =
+              event.type === "checkout.session.completed" ||
+              event.type === "checkout.session.async_payment_succeeded";
+            if (isSuccessEvent && session.payment_status === "paid") {
+              if (session.status !== "complete") {
+                return res.status(500).json({ received: false });
+              }
+
+              const updatedBooking = await syncVerifiedPayment(
+                booking,
+                session,
+                event.id,
+              );
+              console.info("[Stripe webhook] Payment synchronization result", {
+                eventId: event.id,
+                sessionId: session.id,
+                bookingId,
+                status: updatedBooking?.status || null,
+                paymentStatus: updatedBooking?.paymentStatus || null,
+                paymentReviewStatus:
+                  updatedBooking?.paymentReviewStatus || null,
+              });
+
+              if (updatedBooking?.paymentStatus !== "paid") {
+                return res.status(409).json({ received: false });
+              }
+              return res.status(200).json({ received: true });
+            }
+
+            if (
+              event.type === "checkout.session.async_payment_succeeded" &&
+              session.payment_status !== "paid"
+            ) {
+              return res.status(500).json({ received: false });
+            }
+
+            if (
+              event.type === "checkout.session.async_payment_failed" &&
+              session.payment_status === "paid"
+            ) {
+              return res.status(200).json({ received: true, ignored: true });
+            }
+
+            const expiredEvent =
+              event.type === "checkout.session.expired" &&
+              session.status === "expired";
+            const failedEvent =
+              event.type === "checkout.session.async_payment_failed";
+            if (
+              event.type === "checkout.session.expired" &&
+              !expiredEvent
+            ) {
+              return res.status(500).json({ received: false });
+            }
+
+            if (expiredEvent || failedEvent) {
+              const now = new Date();
+              const result = await bookingCollection.updateOne(
+                {
+                  _id: booking._id,
+                  customerId: booking.customerId,
+                  stripeSessionId: session.id,
+                  status: "pending_payment",
+                  paymentStatus: "unpaid",
+                  stripeEventIds: { $ne: event.id },
+                },
+                {
+                  $set: {
+                    status: "expired",
+                    paymentStatus: failedEvent ? "failed" : "unpaid",
+                    holdExpiresAt: now,
+                    updatedAt: now,
+                  },
+                  $addToSet: { stripeEventIds: event.id },
+                },
+              );
+
+              if (result.matchedCount !== 1) {
+                const current = await bookingCollection.findOne(
+                  { _id: booking._id },
+                  { projection: { status: 1, paymentStatus: 1 } },
+                );
+                if (
+                  current?.paymentStatus === "paid" ||
+                  current?.status === "expired"
+                ) {
+                  return res.status(200).json({ received: true, ignored: true });
+                }
+                return res.status(409).json({ received: false });
+              }
+            } else if (event.type === "checkout.session.completed") {
+              await bookingCollection.updateOne(
+                {
+                  _id: booking._id,
+                  status: "pending_payment",
+                  paymentStatus: "unpaid",
+                  stripeEventIds: { $ne: event.id },
+                },
+                {
+                  $set: { updatedAt: new Date() },
+                  $addToSet: { stripeEventIds: event.id },
+                },
+              );
+            }
+
+            return res.status(200).json({ received: true });
+          }
+
+          const eventObject = event.data.object;
+          let booking;
+          let refundInfo;
+
+          if (event.type === "charge.refunded") {
+            const paymentIntentId =
+              typeof eventObject.payment_intent === "string"
+                ? eventObject.payment_intent
+                : eventObject.payment_intent?.id;
+            booking = paymentIntentId
+              ? await bookingCollection.findOne({
+                  stripePaymentIntentId: paymentIntentId,
+                })
+              : null;
+            refundInfo = {
+              id: eventObject.refunds?.data?.[0]?.id || null,
+              amount: eventObject.amount_refunded,
+              currency: eventObject.currency,
+              status: "succeeded",
+              paymentIntentId,
+              metadata: {},
+            };
+          } else {
+            const paymentIntentId =
+              typeof eventObject.payment_intent === "string"
+                ? eventObject.payment_intent
+                : eventObject.payment_intent?.id;
+            const bookingId = eventObject.metadata?.bookingId;
+            booking = ObjectId.isValid(bookingId)
+              ? await bookingCollection.findOne({
+                  _id: new ObjectId(bookingId),
+                  stripePaymentIntentId: paymentIntentId,
+                })
+              : eventObject.id
+                ? await bookingCollection.findOne({
+                    "refund.stripeRefundId": eventObject.id,
+                  })
+                : null;
+            refundInfo = {
+              id: eventObject.id,
+              amount: eventObject.amount,
+              currency: eventObject.currency,
+              status:
+                event.type === "refund.failed"
+                  ? "failed"
+                  : eventObject.status,
+              failureReason: eventObject.failure_reason || null,
+              paymentIntentId,
+              metadata: eventObject.metadata || {},
+              created: eventObject.created,
+            };
+          }
+
+          if (!booking || !refundInfo.paymentIntentId) {
+            console.error("[Stripe webhook] Refund could not be matched", {
+              eventId: event.id,
+              eventType: event.type,
+              refundId: refundInfo.id,
+            });
+            return res.status(500).json({ received: false });
+          }
+
+          if (
+            Array.isArray(booking.stripeEventIds) &&
+            booking.stripeEventIds.includes(event.id)
+          ) {
+            return res.status(200).json({ received: true, duplicate: true });
+          }
+
+          const refundAttempt = Number(refundInfo.metadata.attempt);
+          if (
+            Number.isFinite(refundAttempt) &&
+            Number(booking.refund?.attempt || 0) > refundAttempt
+          ) {
+            return res.status(200).json({ received: true, ignored: true });
+          }
+
+          const amountMinor = Number(refundInfo.amount);
+          const bookingAmountMinor = toStripeMinorUnits(booking.totalAmount);
+          const currencyMatches =
+            typeof booking.currency === "string" &&
+            refundInfo.currency?.toUpperCase() === booking.currency.toUpperCase();
+          if (
+            !Number.isSafeInteger(amountMinor) ||
+            amountMinor < 0 ||
+            bookingAmountMinor === null ||
+            amountMinor > bookingAmountMinor ||
+            !currencyMatches
+          ) {
+            console.error("[Stripe webhook] Refund amount/currency mismatch", {
+              eventId: event.id,
+              refundId: refundInfo.id,
+              bookingId: booking._id.toString(),
+            });
+            return res.status(500).json({ received: false });
+          }
+
+          const stripeRefundStatus =
+            refundInfo.status === "succeeded"
+              ? "succeeded"
+              : refundInfo.status === "pending"
+                ? "pending"
+                : "failed";
+          const fullRefund = amountMinor >= bookingAmountMinor;
+          const previousRefundAmount = toStripeMinorUnits(
+            booking.refund?.amount,
+          );
+          if (
+            stripeRefundStatus === "succeeded" &&
+            (booking.paymentStatus === "refunded" ||
+              (booking.paymentStatus === "partially_refunded" &&
+                previousRefundAmount !== null &&
+                amountMinor < previousRefundAmount)) &&
+            !fullRefund
+          ) {
+            return res.status(200).json({ received: true, ignored: true });
+          }
+          const now = new Date();
+          const refundSet = {
+            "refund.stripeRefundId":
+              refundInfo.id || booking.refund?.stripeRefundId || null,
+            "refund.amount": amountMinor / 100,
+            "refund.currency": booking.currency,
+            "refund.status": stripeRefundStatus,
+            "refund.reason":
+              refundInfo.metadata.reason ||
+              booking.refund?.reason ||
+              "owner_rejected",
+            "refund.requestedAt":
+              booking.refund?.requestedAt ||
+              (refundInfo.created
+                ? new Date(refundInfo.created * 1000)
+                : now),
+            "refund.completedAt":
+              stripeRefundStatus === "succeeded" ? now : null,
+            "refund.failureReason":
+              stripeRefundStatus === "failed"
+                ? refundInfo.failureReason || "Stripe reported a failed refund"
+                : null,
+            "refund.attempt": Number.isFinite(refundAttempt)
+              ? refundAttempt
+              : booking.refund?.attempt || 1,
+            updatedAt: now,
+          };
+          if (stripeRefundStatus === "succeeded") {
+            refundSet.paymentStatus = fullRefund
+              ? "refunded"
+              : "partially_refunded";
+            if (fullRefund && booking.paymentReviewStatus) {
+              refundSet.paymentReviewStatus = "resolved";
+            }
+          }
+
+          const updateFilter = {
+            _id: booking._id,
+            stripePaymentIntentId: refundInfo.paymentIntentId,
+            stripeEventIds: { $ne: event.id },
+          };
+          if (
+            Number.isFinite(refundAttempt) &&
+            booking.refund?.attempt !== undefined
+          ) {
+            updateFilter["refund.attempt"] = refundAttempt;
+          }
+          if (stripeRefundStatus !== "succeeded") {
+            updateFilter["refund.status"] = { $ne: "succeeded" };
+            updateFilter.paymentStatus = { $ne: "refunded" };
+          }
+
+          const updateResult = await bookingCollection.updateOne(
+            updateFilter,
+            {
+              $set: refundSet,
+              $addToSet: { stripeEventIds: event.id },
+            },
+          );
+          if (updateResult.matchedCount !== 1) {
+            const current = await bookingCollection.findOne(
+              { _id: booking._id },
+              { projection: { "refund.status": 1, paymentStatus: 1 } },
+            );
+            if (
+              current?.refund?.status === "succeeded" ||
+              current?.paymentStatus === "refunded"
+            ) {
+              return res.status(200).json({ received: true, ignored: true });
+            }
+            return res.status(409).json({ received: false });
+          }
+
+          console.info("[Stripe webhook] Refund synchronized", {
+            eventId: event.id,
+            eventType: event.type,
+            bookingId: booking._id.toString(),
+            refundId: refundInfo.id,
+            refundStatus: stripeRefundStatus,
+          });
+          return res.status(200).json({ received: true });
+        } catch (error) {
+          console.error("[Stripe webhook] Processing failed:", error.message);
+          return res.status(500).json({ received: false });
+        }
+      },
+    );
+
+    app.use(express.json());
+
+    // ------------------------------Vehicle  api---------------------------------------------------
 
     app.post(
       "/api/v1/vehicles",
@@ -164,7 +945,7 @@ async function run() {
           const newVehicle = {
             ...vehicleData,
             ownerId: req.user.sub,
-            status: "pending",
+            status: "approved",
             availability: "available",
             createdAt: new Date(),
             updatedAt: new Date(),
@@ -417,17 +1198,1352 @@ async function run() {
       }
     });
 
+    //------------------------------Booking Api -----------------------------------------------------
+
+    app.get("/api/v1/vehicles/:id/availability", async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { startDate, endDate } = req.query;
+
+        // Validate vehicle ID
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid vehicle ID",
+          });
+        }
+
+        // Validate dates
+        if (!isValidDateOnly(startDate) || !isValidDateOnly(endDate)) {
+          return res.status(400).json({
+            success: false,
+            message: "Valid startDate and endDate are required (YYYY-MM-DD)",
+          });
+        }
+
+        const rentalDays = getRentalDays(startDate, endDate);
+
+        if (rentalDays < 1) {
+          return res.status(400).json({
+            success: false,
+            message: "End date must be after start date",
+          });
+        }
+
+        const today = new Date().toISOString().slice(0, 10);
+
+        if (startDate < today) {
+          return res.status(400).json({
+            success: false,
+            message: "Start date cannot be in the past",
+          });
+        }
+
+        // Check vehicle
+        const vehicle = await vehicleCollection.findOne(
+          {
+            _id: new ObjectId(id),
+            status: "approved",
+          },
+          {
+            projection: {
+              brand: 1,
+              model: 1,
+              pricePerDay: 1,
+            },
+          },
+        );
+
+        if (!vehicle) {
+          return res.status(404).json({
+            success: false,
+            message: "Vehicle not found or not available for booking",
+          });
+        }
+
+        // Find overlapping active bookings
+        const existingBooking = await bookingCollection.findOne({
+          vehicleId: new ObjectId(id),
+
+          $or: [
+            {
+              status: { $in: ["confirmed", "pending_owner_approval"] },
+            },
+            {
+              status: "pending_payment",
+              holdExpiresAt: { $gt: new Date() },
+            },
+          ],
+
+          // Date overlap condition
+          startDate: { $lt: endDate },
+          endDate: { $gt: startDate },
+        });
+
+        const isAvailable = !existingBooking;
+
+        const rentalPrice = rentalDays * vehicle.pricePerDay;
+
+        return res.status(200).json({
+          success: true,
+          message: isAvailable
+            ? "Vehicle is available for the selected dates"
+            : "Vehicle is already booked for the selected dates",
+
+          data: {
+            vehicleId: vehicle._id,
+            vehicleName: `${vehicle.brand} ${vehicle.model}`,
+
+            startDate,
+            endDate,
+
+            rentalDays,
+            pricePerDay: vehicle.pricePerDay,
+            totalAmount: rentalPrice,
+
+            currency: "BDT",
+            isAvailable,
+          },
+        });
+      } catch (error) {
+        console.error("Availability check error:", error);
+
+        return res.status(500).json({
+          success: false,
+          message: "Failed to check vehicle availability",
+        });
+      }
+    });
+
+    app.get("/api/v1/bookings", requireAuth, async (req, res) => {
+      try {
+        const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(
+          100,
+          Math.max(1, Number.parseInt(req.query.limit, 10) || 20),
+        );
+        const filter = {};
+
+        if (req.user.role === "customer") {
+          filter.customerId = req.user.sub;
+        } else if (req.user.role === "owner") {
+          filter["vehicle.ownerId"] = req.user.sub;
+        } else if (req.user.role !== "admin") {
+          return res.status(403).json({
+            success: false,
+            message: "You do not have permission to view bookings",
+          });
+        }
+
+        if (req.query.status) {
+          const validStatuses = [
+            "pending_payment",
+            "pending_owner_approval",
+            "confirmed",
+            "rejected",
+            "expired",
+            "completed",
+          ];
+          if (!validStatuses.includes(req.query.status)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid booking status filter",
+            });
+          }
+          filter.status = req.query.status;
+        }
+        if (req.query.paymentStatus) {
+          const validPaymentStatuses = [
+            "unpaid",
+            "paid",
+            "failed",
+            "refunded",
+            "partially_refunded",
+          ];
+          if (!validPaymentStatuses.includes(req.query.paymentStatus)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid payment status filter",
+            });
+          }
+          filter.paymentStatus = req.query.paymentStatus;
+        }
+        if (req.query.refundStatus) {
+          if (
+            !["not_required", "pending", "succeeded", "failed"].includes(
+              req.query.refundStatus,
+            )
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid refund status filter",
+            });
+          }
+          filter["refund.status"] =
+            req.query.refundStatus === "not_required"
+              ? { $exists: false }
+              : req.query.refundStatus;
+        }
+
+        const results = await bookingCollection
+          .aggregate([
+            {
+              $lookup: {
+                from: "vehicle",
+                localField: "vehicleId",
+                foreignField: "_id",
+                as: "vehicle",
+              },
+            },
+            {
+              $unwind: {
+                path: "$vehicle",
+                preserveNullAndEmptyArrays: true,
+              },
+            },
+            { $match: filter },
+            { $sort: { createdAt: -1, _id: -1 } },
+            {
+              $facet: {
+                items: [
+                  { $skip: (page - 1) * limit },
+                  { $limit: limit },
+                  {
+                    $lookup: {
+                      from: "user",
+                      let: { customerId: "$customerId" },
+                      pipeline: [
+                        {
+                          $match: {
+                            $expr: {
+                              $eq: [
+                                { $toString: "$_id" },
+                                "$$customerId",
+                              ],
+                            },
+                          },
+                        },
+                        {
+                          $project: {
+                            _id: 0,
+                            name: 1,
+                            email: 1,
+                          },
+                        },
+                      ],
+                      as: "customer",
+                    },
+                  },
+                  {
+                    $unwind: {
+                      path: "$customer",
+                      preserveNullAndEmptyArrays: true,
+                    },
+                  },
+                  {
+                    $project: {
+                      _id: 1,
+                      vehicleId: 1,
+                      startDate: 1,
+                      endDate: 1,
+                      rentalDays: 1,
+                      pricePerDay: 1,
+                      totalAmount: 1,
+                      currency: 1,
+                      status: 1,
+                      paymentStatus: 1,
+                      paymentReviewStatus: 1,
+                      paidAt: 1,
+                      holdExpiresAt: 1,
+                      createdAt: 1,
+                      updatedAt: 1,
+                      refund: {
+                        status: "$refund.status",
+                        amount: "$refund.amount",
+                        currency: "$refund.currency",
+                        reason: "$refund.reason",
+                        requestedAt: "$refund.requestedAt",
+                        completedAt: "$refund.completedAt",
+                        failureReason: "$refund.failureReason",
+                        attempt: "$refund.attempt",
+                      },
+                      vehicle: {
+                        _id: "$vehicle._id",
+                        brand: "$vehicle.brand",
+                        model: "$vehicle.model",
+                        images: "$vehicle.images",
+                      },
+                      customer: {
+                        name: "$customer.name",
+                        email: "$customer.email",
+                      },
+                    },
+                  },
+                ],
+                total: [{ $count: "count" }],
+              },
+            },
+          ])
+          .toArray();
+        const result = results[0] || { items: [], total: [] };
+        const total = result.total[0]?.count || 0;
+
+        return res.status(200).json({
+          success: true,
+          data: result.items,
+          pagination: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+          },
+        });
+      } catch (error) {
+        console.error("List bookings error:", error);
+        return res.status(500).json({
+          success: false,
+          message: "Failed to load bookings",
+        });
+      }
+    });
+
+    app.get("/api/v1/bookings/:id", requireAuth, async (req, res) => {
+      try {
+        if (!ObjectId.isValid(req.params.id)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid booking ID",
+          });
+        }
+
+        const booking = await bookingCollection.findOne({
+          _id: new ObjectId(req.params.id),
+        });
+        if (!booking) {
+          return res.status(404).json({
+            success: false,
+            message: "Booking not found",
+          });
+        }
+
+        const vehicle = await vehicleCollection.findOne({
+          _id: booking.vehicleId,
+        });
+        const canAccess =
+          req.user.role === "admin" ||
+          (req.user.role === "customer" &&
+            booking.customerId === req.user.sub) ||
+          (req.user.role === "owner" && vehicle?.ownerId === req.user.sub);
+        if (!canAccess) {
+          return res.status(403).json({
+            success: false,
+            message: "You do not have permission to view this booking",
+          });
+        }
+
+        const customer = ObjectId.isValid(booking.customerId)
+          ? await userCollection.findOne(
+              { _id: new ObjectId(booking.customerId) },
+              { projection: { name: 1, email: 1 } },
+            )
+          : null;
+        const safeBooking = safeBookingResponse(booking);
+
+        return res.status(200).json({
+          success: true,
+          data: {
+            ...safeBooking,
+            vehicle: vehicle
+              ? {
+                  _id: vehicle._id,
+                  brand: vehicle.brand,
+                  model: vehicle.model,
+                  images: vehicle.images,
+                }
+              : null,
+            customer: customer
+              ? { name: customer.name, email: customer.email }
+              : null,
+            refund: booking.refund
+              ? {
+                  status: booking.refund.status,
+                  amount: booking.refund.amount,
+                  currency: booking.refund.currency,
+                  reason: booking.refund.reason,
+                  requestedAt: booking.refund.requestedAt,
+                  completedAt: booking.refund.completedAt,
+                  failureReason: booking.refund.failureReason,
+                  attempt: booking.refund.attempt,
+                }
+              : null,
+          },
+        });
+      } catch (error) {
+        console.error("Get booking error:", error);
+        return res.status(500).json({
+          success: false,
+          message: "Failed to load booking",
+        });
+      }
+    });
+
+    app.post(
+      "/api/v1/bookings/:id/reconcile-payment",
+      requireAuth,
+      async (req, res) => {
+        try {
+          if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid booking ID",
+            });
+          }
+          if (!["customer", "admin"].includes(req.user.role)) {
+            return res.status(403).json({
+              success: false,
+              message: "You cannot verify this booking payment",
+            });
+          }
+
+          let booking = await bookingCollection.findOne({
+            _id: new ObjectId(req.params.id),
+          });
+          if (!booking) {
+            return res.status(404).json({
+              success: false,
+              message: "Booking not found",
+            });
+          }
+          if (
+            req.user.role === "customer" &&
+            booking.customerId !== req.user.sub
+          ) {
+            return res.status(403).json({
+              success: false,
+              message: "You cannot verify this booking payment",
+            });
+          }
+
+          if (
+            ["paid", "refunded", "partially_refunded"].includes(
+              booking.paymentStatus,
+            )
+          ) {
+            return res.status(200).json({
+              success: true,
+              data: {
+                _id: booking._id,
+                status: booking.status,
+                paymentStatus: booking.paymentStatus,
+                paymentReviewStatus: booking.paymentReviewStatus,
+                paidAt: booking.paidAt,
+              },
+            });
+          }
+          if (!booking.stripeSessionId) {
+            return res.status(409).json({
+              success: false,
+              message: "No Checkout Session exists for this booking",
+            });
+          }
+
+          const checkoutSession = await stripe.checkout.sessions.retrieve(
+            booking.stripeSessionId,
+          );
+          if (!checkoutSessionMatchesBooking(booking, checkoutSession)) {
+            console.error("[Payment reconciliation] Session mismatch", {
+              bookingId: booking._id.toString(),
+              sessionId: booking.stripeSessionId,
+            });
+            return res.status(409).json({
+              success: false,
+              message: "Checkout Session does not match this booking",
+            });
+          }
+
+          if (
+            checkoutSession.status !== "complete" ||
+            checkoutSession.payment_status !== "paid"
+          ) {
+            return res.status(200).json({
+              success: true,
+              data: {
+                _id: booking._id,
+                status: booking.status,
+                paymentStatus: booking.paymentStatus,
+              },
+            });
+          }
+
+          booking = await syncVerifiedPayment(booking, checkoutSession);
+          if (booking.paymentStatus !== "paid") {
+            return res.status(409).json({
+              success: false,
+              message: "Payment needs administrative review",
+              data: {
+                _id: booking._id,
+                status: booking.status,
+                paymentStatus: booking.paymentStatus,
+                paymentReviewStatus: booking.paymentReviewStatus,
+              },
+            });
+          }
+
+          return res.status(200).json({
+            success: true,
+            data: {
+              _id: booking._id,
+              status: booking.status,
+              paymentStatus: booking.paymentStatus,
+              paymentReviewStatus: booking.paymentReviewStatus,
+              paidAt: booking.paidAt,
+            },
+          });
+        } catch (error) {
+          console.error("Payment reconciliation error:", error.message);
+          return res.status(error.statusCode || 502).json({
+            success: false,
+            message:
+              error.statusCode === 409
+                ? error.message
+                : "Unable to verify payment with Stripe",
+          });
+        }
+      },
+    );
+
+    app.patch(
+      "/api/v1/bookings/:id/status",
+      requireAuth,
+      requireRole("owner", "admin"),
+      async (req, res) => {
+        try {
+          if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid booking ID",
+            });
+          }
+          const nextStatus = req.body?.status;
+          if (!["confirmed", "rejected", "completed"].includes(nextStatus)) {
+            return res.status(400).json({
+              success: false,
+              message: "Status must be confirmed, rejected, or completed",
+            });
+          }
+
+          let booking = await bookingCollection.findOne({
+            _id: new ObjectId(req.params.id),
+          });
+          if (!booking) {
+            return res.status(404).json({
+              success: false,
+              message: "Booking not found",
+            });
+          }
+
+          const vehicle = await vehicleCollection.findOne(
+            { _id: booking.vehicleId },
+            { projection: { ownerId: 1 } },
+          );
+          if (
+            req.user.role === "owner" &&
+            vehicle?.ownerId !== req.user.sub
+          ) {
+            return res.status(403).json({
+              success: false,
+              message: "You cannot manage this booking",
+            });
+          }
+
+          if (nextStatus === "confirmed" || nextStatus === "completed") {
+            const allowedCurrentStatus =
+              nextStatus === "confirmed"
+                ? "pending_owner_approval"
+                : "confirmed";
+            const result = await bookingCollection.updateOne(
+              {
+                _id: booking._id,
+                status: allowedCurrentStatus,
+                paymentStatus: "paid",
+              },
+              {
+                $set: { status: nextStatus, updatedAt: new Date() },
+              },
+            );
+            if (result.matchedCount !== 1) {
+              return res.status(409).json({
+                success: false,
+                message: `Booking cannot be ${nextStatus} from its current state`,
+              });
+            }
+            booking = await bookingCollection.findOne({ _id: booking._id });
+            return res.status(200).json({
+              success: true,
+              data: safeBookingResponse(booking),
+            });
+          }
+
+          if (booking.status === "rejected") {
+            return res.status(200).json({
+              success: true,
+              data: safeBookingResponse(booking),
+            });
+          }
+
+          if (
+            booking.status === "pending_payment" &&
+            booking.paymentStatus === "unpaid"
+          ) {
+            if (booking.stripeSessionId) {
+              let checkoutSession = await stripe.checkout.sessions.retrieve(
+                booking.stripeSessionId,
+              );
+              if (!checkoutSessionMatchesBooking(booking, checkoutSession)) {
+                return res.status(409).json({
+                  success: false,
+                  message: "Checkout Session does not match this booking",
+                });
+              }
+              if (checkoutSession.payment_status === "paid") {
+                booking = await syncVerifiedPayment(booking, checkoutSession);
+              } else if (checkoutSession.status === "open") {
+                await stripe.checkout.sessions.expire(booking.stripeSessionId);
+                checkoutSession = await stripe.checkout.sessions.retrieve(
+                  booking.stripeSessionId,
+                );
+                if (checkoutSession.payment_status === "paid") {
+                  booking = await syncVerifiedPayment(booking, checkoutSession);
+                } else if (checkoutSession.status !== "expired") {
+                  return res.status(409).json({
+                    success: false,
+                    message: "Checkout is still being processed",
+                  });
+                }
+              } else if (checkoutSession.status === "complete") {
+                return res.status(409).json({
+                  success: false,
+                  message: "Payment is still being processed",
+                });
+              }
+            }
+
+            if (
+              booking.status === "pending_payment" &&
+              booking.paymentStatus === "unpaid"
+            ) {
+              const rejectFilter = {
+                _id: booking._id,
+                status: "pending_payment",
+                paymentStatus: "unpaid",
+              };
+              if (booking.stripeSessionId) {
+                rejectFilter.stripeSessionId = booking.stripeSessionId;
+              } else {
+                rejectFilter.$or = [
+                  { stripeSessionId: { $exists: false } },
+                  { stripeSessionId: null },
+                ];
+              }
+              const result = await bookingCollection.updateOne(
+                rejectFilter,
+                {
+                  $set: {
+                    status: "rejected",
+                    holdExpiresAt: new Date(),
+                    updatedAt: new Date(),
+                  },
+                },
+              );
+              if (result.matchedCount !== 1) {
+                return res.status(409).json({
+                  success: false,
+                  message: "Booking state changed; refresh and try again",
+                });
+              }
+              booking = await bookingCollection.findOne({ _id: booking._id });
+              return res.status(200).json({
+                success: true,
+                data: safeBookingResponse(booking),
+              });
+            }
+          }
+
+          if (
+            booking.status !== "pending_owner_approval" ||
+            booking.paymentStatus !== "paid" ||
+            !booking.stripePaymentIntentId
+          ) {
+            return res.status(409).json({
+              success: false,
+              message: "Booking cannot be rejected from its current state",
+            });
+          }
+
+          const attempt = Math.max(1, Number(booking.refund?.attempt) || 1);
+          const now = new Date();
+          const claim = await bookingCollection.updateOne(
+            {
+              _id: booking._id,
+              status: "pending_owner_approval",
+              paymentStatus: "paid",
+              stripePaymentIntentId: booking.stripePaymentIntentId,
+              "refund.status": { $exists: false },
+            },
+            {
+              $set: {
+                status: "rejected",
+                paymentReviewStatus: "refund_pending",
+                refund: {
+                  status: "pending",
+                  amount: booking.totalAmount,
+                  currency: booking.currency,
+                  reason: "owner_rejected",
+                  attempt,
+                  requestedAt: now,
+                  completedAt: null,
+                  failureReason: null,
+                },
+                updatedAt: now,
+              },
+            },
+          );
+          if (claim.matchedCount !== 1) {
+            const current = await bookingCollection.findOne({
+              _id: booking._id,
+            });
+            if (
+              current?.status === "rejected" &&
+              current.paymentStatus === "refunded"
+            ) {
+              return res.status(200).json({
+                success: true,
+                data: safeBookingResponse(current),
+              });
+            }
+            return res.status(409).json({
+              success: false,
+              message: "Booking has already been processed",
+            });
+          }
+
+          booking = await bookingCollection.findOne({ _id: booking._id });
+          try {
+            booking = await executeRefundAttempt(booking, attempt);
+          } catch (error) {
+            console.error("Automatic booking refund failed:", error.message);
+            booking = await bookingCollection.findOne({ _id: booking._id });
+            return res.status(502).json({
+              success: false,
+              message: "Booking rejected, but the refund needs to be retried",
+              data: safeBookingResponse(booking),
+            });
+          }
+
+          return res.status(200).json({
+            success: true,
+            data: safeBookingResponse(booking),
+          });
+        } catch (error) {
+          console.error("Update booking status error:", error.message);
+          return res.status(502).json({
+            success: false,
+            message: "Unable to update booking status",
+          });
+        }
+      },
+    );
+
+    app.post(
+      "/api/v1/bookings/:id/refund-retry",
+      requireAuth,
+      requireRole("admin"),
+      async (req, res) => {
+        try {
+          if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid booking ID",
+            });
+          }
+
+          const booking = await bookingCollection.findOne({
+            _id: new ObjectId(req.params.id),
+          });
+          if (!booking) {
+            return res.status(404).json({
+              success: false,
+              message: "Booking not found",
+            });
+          }
+          if (
+            booking.status !== "rejected" ||
+            booking.paymentStatus !== "paid" ||
+            !booking.stripePaymentIntentId
+          ) {
+            return res.status(409).json({
+              success: false,
+              message: "This booking is not eligible for a refund",
+            });
+          }
+          if (booking.refund?.status === "pending") {
+            return res.status(409).json({
+              success: false,
+              message: "A refund is already being processed",
+            });
+          }
+          if (booking.refund?.status === "succeeded") {
+            return res.status(409).json({
+              success: false,
+              message: "This booking has already been refunded",
+            });
+          }
+          if (
+            booking.refund?.status !== "failed" &&
+            booking.paymentReviewStatus !== "refund_required"
+          ) {
+            return res.status(409).json({
+              success: false,
+              message: "No failed refund is available to retry",
+            });
+          }
+
+          const previousAttempt = Number(booking.refund?.attempt) || 0;
+          const newAttempt =
+            booking.refund?.status === "failed" &&
+            booking.refund.stripeRefundId
+              ? previousAttempt + 1
+              : Math.max(1, previousAttempt);
+          const now = new Date();
+          const claimFilter = {
+            _id: booking._id,
+            status: "rejected",
+            paymentStatus: { $in: ["paid", "partially_refunded"] },
+            stripePaymentIntentId: booking.stripePaymentIntentId,
+            "refund.status": booking.refund?.status || { $exists: false },
+            "refund.attempt": booking.refund?.attempt ?? { $exists: false },
+          };
+          const claimUpdate = {
+            $set: {
+              paymentReviewStatus: "refund_pending",
+              "refund.status": "pending",
+              "refund.amount": booking.totalAmount,
+              "refund.currency": booking.currency,
+              "refund.reason":
+                booking.refund?.reason || "booking_no_longer_available",
+              "refund.attempt": newAttempt,
+              "refund.requestedAt": now,
+              "refund.completedAt": null,
+              "refund.failureReason": null,
+              updatedAt: now,
+            },
+          };
+          if (newAttempt > previousAttempt) {
+            claimUpdate.$unset = { "refund.stripeRefundId": "" };
+          }
+
+          const claim = await bookingCollection.updateOne(
+            claimFilter,
+            claimUpdate,
+          );
+          if (claim.matchedCount !== 1) {
+            return res.status(409).json({
+              success: false,
+              message: "Refund state changed; refresh and try again",
+            });
+          }
+
+          const claimedBooking = await bookingCollection.findOne({
+            _id: booking._id,
+          });
+          try {
+            const updatedBooking = await executeRefundAttempt(
+              claimedBooking,
+              newAttempt,
+            );
+            return res.status(200).json({
+              success: true,
+              data: safeBookingResponse(updatedBooking),
+            });
+          } catch (error) {
+            console.error("Manual booking refund retry failed:", error.message);
+            const updatedBooking = await bookingCollection.findOne({
+              _id: booking._id,
+            });
+            return res.status(502).json({
+              success: false,
+              message: "Refund failed; the booking remains flagged for review",
+              data: safeBookingResponse(updatedBooking),
+            });
+          }
+        } catch (error) {
+          console.error("Retry booking refund error:", error.message);
+          return res.status(500).json({
+            success: false,
+            message: "Failed to retry refund",
+          });
+        }
+      },
+    );
+
+    app.post("/api/v1/bookings", requireAuth, async (req, res) => {
+      const session = client.startSession();
+
+      try {
+        const { vehicleId, startDate, endDate } = req.body;
+
+        // Validate vehicle ID
+        if (!ObjectId.isValid(vehicleId)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid vehicle ID",
+          });
+        }
+
+        // Validate dates
+        if (!isValidDateOnly(startDate) || !isValidDateOnly(endDate)) {
+          return res.status(400).json({
+            success: false,
+            message: "Valid startDate and endDate are required (YYYY-MM-DD)",
+          });
+        }
+
+        const rentalDays = getRentalDays(startDate, endDate);
+
+        if (rentalDays < 1) {
+          return res.status(400).json({
+            success: false,
+            message: "End date must be after start date",
+          });
+        }
+
+        const today = new Date().toISOString().slice(0, 10);
+
+        if (startDate < today) {
+          return res.status(400).json({
+            success: false,
+            message: "Start date cannot be in the past",
+          });
+        }
+
+        const vehicleObjectId = new ObjectId(vehicleId);
+        const customerId = req.user.sub;
+
+        let createdBooking;
+
+        await session.withTransaction(async () => {
+          // Find approved vehicle
+          const vehicle = await vehicleCollection.findOne(
+            {
+              _id: vehicleObjectId,
+              status: "approved",
+            },
+            { session },
+          );
+
+          if (!vehicle) {
+            const error = new Error("Vehicle not found or not available");
+            error.statusCode = 404;
+            throw error;
+          }
+
+          // Prevent owner from booking their own vehicle
+          if (vehicle.ownerId === customerId) {
+            const error = new Error("You cannot book your own vehicle");
+            error.statusCode = 403;
+            throw error;
+          }
+
+          /*
+          Write to the vehicle document inside the transaction.
+          Concurrent booking attempts for the same vehicle will
+          contend on this document.
+        */
+          const vehicleLock = await vehicleCollection.updateOne(
+            { _id: vehicleObjectId },
+            {
+              $inc: { bookingVersion: 1 },
+              $set: { updatedAt: new Date() },
+            },
+            { session },
+          );
+
+          if (vehicleLock.matchedCount !== 1) {
+            const error = new Error("Unable to reserve this vehicle");
+            error.statusCode = 409;
+            throw error;
+          }
+
+          // Check overlapping bookings again inside transaction
+          const existingBooking = await bookingCollection.findOne(
+            {
+              vehicleId: vehicleObjectId,
+
+              $or: [
+                {
+                  status: { $in: ["confirmed", "pending_owner_approval"] },
+                },
+                {
+                  status: "pending_payment",
+                  holdExpiresAt: { $gt: new Date() },
+                },
+              ],
+
+              startDate: { $lt: endDate },
+              endDate: { $gt: startDate },
+            },
+            { session },
+          );
+
+          if (existingBooking) {
+            const error = new Error(
+              "Vehicle is already booked for the selected dates",
+            );
+            error.statusCode = 409;
+            throw error;
+          }
+
+          // Calculate price on backend
+          const pricePerDay = vehicle.pricePerDay;
+          const totalAmount = rentalDays * pricePerDay;
+
+          // Temporary booking hold
+          const now = new Date();
+          const holdExpiresAt = new Date(now.getTime() + 30 * 60 * 1000);
+
+          const newBooking = {
+            vehicleId: vehicleObjectId,
+            customerId,
+
+            startDate,
+            endDate,
+
+            rentalDays,
+            pricePerDay,
+            totalAmount,
+            currency: "BDT",
+
+            status: "pending_payment",
+            paymentStatus: "unpaid",
+
+            holdExpiresAt,
+
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          const result = await bookingCollection.insertOne(newBooking, {
+            session,
+          });
+
+          createdBooking = {
+            _id: result.insertedId,
+            ...newBooking,
+          };
+        });
+
+        return res.status(201).json({
+          success: true,
+          message: "Booking created. Please complete your payment.",
+          data: createdBooking,
+        });
+      } catch (error) {
+        console.error("Create booking error:", error);
+
+        return res.status(error.statusCode || 500).json({
+          success: false,
+          message: error.statusCode
+            ? error.message
+            : "Failed to create booking",
+        });
+      } finally {
+        await session.endSession();
+      }
+    });
+
+    app.post("/api/v1/payments/checkout-session", requireAuth, async (req, res) => {
+      try {
+        if (!process.env.CLIENT_URL) {
+          console.error("CLIENT_URL is not configured");
+          return res.status(500).json({
+            success: false,
+            message: "Checkout is not configured",
+          });
+        }
+
+        let clientOrigin;
+        try {
+          const clientUrl = new URL(process.env.CLIENT_URL);
+          if (
+            !["http:", "https:"].includes(clientUrl.protocol) ||
+            clientUrl.username ||
+            clientUrl.password
+          ) {
+            throw new Error("Invalid client URL");
+          }
+          clientOrigin = clientUrl.origin;
+        } catch {
+          console.error("CLIENT_URL is invalid");
+          return res.status(500).json({
+            success: false,
+            message: "Checkout is not configured",
+          });
+        }
+
+        const { bookingId } = req.body;
+        if (!ObjectId.isValid(bookingId)) {
+          return res.status(400).json({
+            success: false,
+            message: "A valid bookingId is required",
+          });
+        }
+
+        const bookingObjectId = new ObjectId(bookingId);
+        const booking = await bookingCollection.findOne({
+          _id: bookingObjectId,
+        });
+
+        if (!booking) {
+          return res.status(404).json({
+            success: false,
+            message: "Booking not found",
+          });
+        }
+
+        if (booking.customerId !== req.user.sub) {
+          return res.status(403).json({
+            success: false,
+            message: "You cannot pay for this booking",
+          });
+        }
+
+        if (
+          booking.status !== "pending_payment" ||
+          booking.paymentStatus !== "unpaid"
+        ) {
+          return res.status(409).json({
+            success: false,
+            message: "This booking is no longer awaiting payment",
+          });
+        }
+
+        const now = new Date();
+        const holdExpiresAt = new Date(booking.holdExpiresAt);
+        if (
+          Number.isNaN(holdExpiresAt.getTime()) ||
+          holdExpiresAt.getTime() <= now.getTime()
+        ) {
+          return res.status(409).json({
+            success: false,
+            message: "The booking hold has expired. Please create a new booking.",
+          });
+        }
+
+        if (booking.stripeSessionId) {
+          const existingSession = await stripe.checkout.sessions.retrieve(
+            booking.stripeSessionId,
+          );
+
+          if (
+            existingSession.status === "open" &&
+            existingSession.expires_at * 1000 > now.getTime() &&
+            existingSession.url
+          ) {
+            return res.status(200).json({
+              success: true,
+              data: {
+                sessionId: existingSession.id,
+                url: existingSession.url,
+                expiresAt: new Date(existingSession.expires_at * 1000),
+              },
+            });
+          }
+
+          if (existingSession.status === "expired") {
+            await bookingCollection.updateOne(
+              {
+                _id: bookingObjectId,
+                customerId: req.user.sub,
+                status: "pending_payment",
+                stripeSessionId: existingSession.id,
+              },
+              {
+                $set: {
+                  status: "expired",
+                  holdExpiresAt: new Date(),
+                  updatedAt: new Date(),
+                },
+              },
+            );
+          }
+
+          return res.status(409).json({
+            success: false,
+            message: "This checkout session is no longer available",
+          });
+        }
+
+        const vehicle = await vehicleCollection.findOne({
+          _id: booking.vehicleId,
+          status: "approved",
+        });
+        if (!vehicle) {
+          return res.status(409).json({
+            success: false,
+            message: "This vehicle is no longer available for booking",
+          });
+        }
+
+        const amount = toStripeMinorUnits(booking.totalAmount);
+        const currency =
+          typeof booking.currency === "string"
+            ? booking.currency.toLowerCase()
+            : "";
+        const vehicleName = [vehicle.brand, vehicle.model]
+          .filter((part) => typeof part === "string" && part.trim())
+          .join(" ");
+
+        if (
+          amount === null ||
+          !/^[a-z]{3}$/.test(currency) ||
+          !vehicleName
+        ) {
+          return res.status(409).json({
+            success: false,
+            message: "The booking does not contain valid payment details",
+          });
+        }
+
+        const expiresAt = Math.ceil(Date.now() / 1000) + 30 * 60;
+        const checkoutSession = await stripe.checkout.sessions.create(
+          {
+            mode: "payment",
+            client_reference_id: bookingObjectId.toString(),
+            metadata: {
+              bookingId: bookingObjectId.toString(),
+              customerId: req.user.sub,
+            },
+            line_items: [
+              {
+                price_data: {
+                  currency,
+                  unit_amount: amount,
+                  product_data: { name: vehicleName },
+                },
+                quantity: 1,
+              },
+            ],
+            success_url: `${clientOrigin}/booking/success?bookingId=${bookingObjectId}`,
+            cancel_url: `${clientOrigin}/vehicles/${booking.vehicleId}?checkout=cancelled`,
+            expires_at: expiresAt,
+          },
+          {
+            idempotencyKey: `booking-checkout-${bookingObjectId}-${new Date(
+              booking.createdAt,
+            ).getTime()}`,
+          },
+        );
+
+        const sessionExpiresAt = new Date(checkoutSession.expires_at * 1000);
+        const updateResult = await bookingCollection.updateOne(
+          {
+            _id: bookingObjectId,
+            customerId: req.user.sub,
+            status: "pending_payment",
+            paymentStatus: "unpaid",
+            stripeSessionId: { $exists: false },
+            holdExpiresAt: booking.holdExpiresAt,
+          },
+          {
+            $set: {
+              stripeSessionId: checkoutSession.id,
+              holdExpiresAt: sessionExpiresAt,
+              updatedAt: new Date(),
+            },
+          },
+        );
+
+        if (updateResult.matchedCount !== 1) {
+          const latestBooking = await bookingCollection.findOne({
+            _id: bookingObjectId,
+            customerId: req.user.sub,
+          });
+
+          if (latestBooking?.stripeSessionId === checkoutSession.id) {
+            return res.status(200).json({
+              success: true,
+              data: {
+                sessionId: checkoutSession.id,
+                url: checkoutSession.url,
+                expiresAt: sessionExpiresAt,
+              },
+            });
+          }
+
+          try {
+            if (checkoutSession.status === "open") {
+              await stripe.checkout.sessions.expire(checkoutSession.id);
+            }
+          } catch (error) {
+            console.error("Unable to expire an unlinked Checkout Session:", error);
+          }
+
+          return res.status(409).json({
+            success: false,
+            message: "The booking changed before checkout could be started",
+          });
+        }
+
+        return res.status(201).json({
+          success: true,
+          data: {
+            sessionId: checkoutSession.id,
+            url: checkoutSession.url,
+            expiresAt: sessionExpiresAt,
+          },
+        });
+      } catch (error) {
+        console.error("Create checkout session error:", error);
+        return res.status(error.statusCode || 502).json({
+          success: false,
+          message: error.statusCode
+            ? error.message
+            : "Unable to start secure checkout. Please try again.",
+        });
+      }
+    });
+
+    app.use((error, req, res, next) => {
+      if (res.headersSent) {
+        return next(error);
+      }
+
+      const statusCode =
+        Number.isInteger(error.statusCode) && error.statusCode >= 400
+          ? error.statusCode
+          : 500;
+      if (statusCode >= 500) {
+        console.error("Unhandled API error:", error);
+      }
+
+      return res.status(statusCode).json({
+        success: false,
+        message:
+          statusCode < 500 ? error.message : "An unexpected server error occurred",
+        ...(error.errors ? { errors: error.errors } : {}),
+      });
+    });
+
     await client.db("admin").command({ ping: 1 });
     console.log(
       "Pinged your deployment. You successfully connected to MongoDB!",
     );
+    app.listen(PORT, () => {
+      console.log(`Server running on port ${PORT}`);
+    });
   } finally {
     // Ensures that the client will close when you finish/error
     //await client.close();
   }
 }
 run().catch(console.dir);
-
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
