@@ -67,6 +67,9 @@ const requireAuth = async (req, res, next) => {
     if (!user) {
       return next(new ApiError(401, "Authentication account no longer exists"));
     }
+    if (user.role === "blocked") {
+      return next(new ApiError(403, "Your account has been blocked."));
+    }
 
     req.user = {
       ...payload,
@@ -1698,6 +1701,1589 @@ async function run() {
       },
     );
 
+    app.get(
+      "/api/v1/customer/dashboard",
+      requireAuth,
+      requireRole("customer"),
+      async (req, res) => {
+        try {
+          const now = new Date();
+          const today = now.toISOString().slice(0, 10);
+          const firstMonth = new Date(
+            Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1),
+          );
+          const nextMonth = new Date(
+            Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1),
+          );
+          const monthlyPerformance = Array.from({ length: 6 }, (_, index) => {
+            const date = new Date(
+              Date.UTC(
+                firstMonth.getUTCFullYear(),
+                firstMonth.getUTCMonth() + index,
+                1,
+              ),
+            );
+            const year = date.getUTCFullYear();
+            return {
+              key: `${year}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`,
+              month: `${date.toLocaleString("en-US", {
+                month: "short",
+                timeZone: "UTC",
+              })} '${String(year).slice(-2)}`,
+              bookings: 0,
+              spending: 0,
+            };
+          });
+          const refundedAmount = {
+            $cond: [
+              { $eq: ["$refund.status", "succeeded"] },
+              { $ifNull: ["$refund.amount", 0] },
+              0,
+            ],
+          };
+          const netAmount = {
+            $subtract: [{ $ifNull: ["$totalAmount", 0] }, refundedAmount],
+          };
+          const safeNetAmount = {
+            $cond: [{ $gt: [netAmount, 0] }, netAmount, 0],
+          };
+          const [aggregation] = await bookingCollection
+            .aggregate([
+              { $match: { customerId: req.user.sub } },
+              {
+                $facet: {
+                  metrics: [
+                    {
+                      $group: {
+                        _id: null,
+                        totalBookings: { $sum: 1 },
+                        activeBookings: {
+                          $sum: {
+                            $cond: [
+                              {
+                                $and: [
+                                  { $eq: ["$status", "confirmed"] },
+                                  { $eq: ["$paymentStatus", "paid"] },
+                                  { $gt: ["$endDate", today] },
+                                ],
+                              },
+                              1,
+                              0,
+                            ],
+                          },
+                        },
+                        completedBookings: {
+                          $sum: {
+                            $cond: [{ $eq: ["$status", "completed"] }, 1, 0],
+                          },
+                        },
+                      },
+                    },
+                  ],
+                  monthlyBookings: [
+                    {
+                      $match: {
+                        createdAt: { $gte: firstMonth, $lt: nextMonth },
+                      },
+                    },
+                    {
+                      $group: {
+                        _id: {
+                          year: { $year: "$createdAt" },
+                          month: { $month: "$createdAt" },
+                        },
+                        bookings: { $sum: 1 },
+                      },
+                    },
+                  ],
+                  monthlySpending: [
+                    {
+                      $match: {
+                        paidAt: { $gte: firstMonth, $lt: nextMonth },
+                        paymentStatus: {
+                          $in: ["paid", "partially_refunded"],
+                        },
+                      },
+                    },
+                    {
+                      $group: {
+                        _id: {
+                          year: { $year: "$paidAt" },
+                          month: { $month: "$paidAt" },
+                        },
+                        spending: { $sum: safeNetAmount },
+                      },
+                    },
+                  ],
+                },
+              },
+            ])
+            .toArray();
+          const metrics = aggregation?.metrics?.[0] || {
+            totalBookings: 0,
+            activeBookings: 0,
+            completedBookings: 0,
+          };
+          const monthMap = new Map(
+            monthlyPerformance.map((month) => [month.key, month]),
+          );
+          for (const item of aggregation?.monthlyBookings || []) {
+            const key = `${item._id.year}-${String(item._id.month).padStart(2, "0")}`;
+            const month = monthMap.get(key);
+            if (month) month.bookings = item.bookings;
+          }
+          for (const item of aggregation?.monthlySpending || []) {
+            const key = `${item._id.year}-${String(item._id.month).padStart(2, "0")}`;
+            const month = monthMap.get(key);
+            if (month) month.spending = item.spending;
+          }
+
+          return res.status(200).json({
+            success: true,
+            data: {
+              metrics: {
+                totalBookings: metrics.totalBookings,
+                activeBookings: metrics.activeBookings,
+                completedBookings: metrics.completedBookings,
+              },
+              monthlyPerformance,
+            },
+          });
+        } catch (error) {
+          console.error("Customer dashboard aggregation failed:", error);
+          return res.status(500).json({
+            success: false,
+            message: "Failed to load customer dashboard data",
+          });
+        }
+      },
+    );
+
+    app.get(
+      "/api/v1/admin/dashboard",
+      requireAuth,
+      requireRole("admin"),
+      async (req, res) => {
+        try {
+          const now = new Date();
+          const firstMonth = new Date(
+            Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1),
+          );
+          const nextMonth = new Date(
+            Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1),
+          );
+          const monthlyPerformance = Array.from({ length: 6 }, (_, index) => {
+            const date = new Date(
+              Date.UTC(
+                firstMonth.getUTCFullYear(),
+                firstMonth.getUTCMonth() + index,
+                1,
+              ),
+            );
+            const year = date.getUTCFullYear();
+            return {
+              key: `${year}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`,
+              month: `${date.toLocaleString("en-US", {
+                month: "short",
+                timeZone: "UTC",
+              })} '${String(year).slice(-2)}`,
+              bookings: 0,
+              revenue: 0,
+            };
+          });
+          const netRevenue = {
+            $cond: [
+              { $eq: ["$paymentStatus", "refunded"] },
+              0,
+              {
+                $cond: [
+                  {
+                    $gt: [
+                      {
+                        $subtract: [
+                          { $ifNull: ["$totalAmount", 0] },
+                          {
+                            $cond: [
+                              { $eq: ["$refund.status", "succeeded"] },
+                              { $ifNull: ["$refund.amount", 0] },
+                              0,
+                            ],
+                          },
+                        ],
+                      },
+                      0,
+                    ],
+                  },
+                  {
+                    $subtract: [
+                      { $ifNull: ["$totalAmount", 0] },
+                      {
+                        $cond: [
+                          { $eq: ["$refund.status", "succeeded"] },
+                          { $ifNull: ["$refund.amount", 0] },
+                          0,
+                        ],
+                      },
+                    ],
+                  },
+                  0,
+                ],
+              },
+            ],
+          };
+
+          const [userOverview, vehicleOverview, bookingOverview] =
+            await Promise.all([
+              userCollection
+                .aggregate([
+                  {
+                    $group: {
+                      _id: null,
+                      totalUsers: { $sum: 1 },
+                      customers: {
+                        $sum: {
+                          $cond: [{ $eq: ["$role", "customer"] }, 1, 0],
+                        },
+                      },
+                      owners: {
+                        $sum: {
+                          $cond: [{ $eq: ["$role", "owner"] }, 1, 0],
+                        },
+                      },
+                      admins: {
+                        $sum: {
+                          $cond: [{ $eq: ["$role", "admin"] }, 1, 0],
+                        },
+                      },
+                    },
+                  },
+                ])
+                .toArray(),
+              vehicleCollection
+                .aggregate([
+                  {
+                    $group: {
+                      _id: null,
+                      totalVehicles: { $sum: 1 },
+                      cars: {
+                        $sum: {
+                          $cond: [{ $eq: ["$vehicleType", "car"] }, 1, 0],
+                        },
+                      },
+                      bikes: {
+                        $sum: {
+                          $cond: [{ $eq: ["$vehicleType", "bike"] }, 1, 0],
+                        },
+                      },
+                      approvedVehicles: {
+                        $sum: {
+                          $cond: [{ $eq: ["$status", "approved"] }, 1, 0],
+                        },
+                      },
+                      pendingVehicles: {
+                        $sum: {
+                          $cond: [{ $eq: ["$status", "pending"] }, 1, 0],
+                        },
+                      },
+                      rejectedVehicles: {
+                        $sum: {
+                          $cond: [{ $eq: ["$status", "rejected"] }, 1, 0],
+                        },
+                      },
+                    },
+                  },
+                ])
+                .toArray(),
+              bookingCollection
+                .aggregate([
+                  {
+                    $facet: {
+                      metrics: [
+                        {
+                          $group: {
+                            _id: null,
+                            totalBookings: { $sum: 1 },
+                            pendingPaymentBookings: {
+                              $sum: {
+                                $cond: [
+                                  { $eq: ["$status", "pending_payment"] },
+                                  1,
+                                  0,
+                                ],
+                              },
+                            },
+                            pendingBookings: {
+                              $sum: {
+                                $cond: [
+                                  {
+                                    $eq: [
+                                      "$status",
+                                      "pending_owner_approval",
+                                    ],
+                                  },
+                                  1,
+                                  0,
+                                ],
+                              },
+                            },
+                            confirmedBookings: {
+                              $sum: {
+                                $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0],
+                              },
+                            },
+                            completedBookings: {
+                              $sum: {
+                                $cond: [{ $eq: ["$status", "completed"] }, 1, 0],
+                              },
+                            },
+                            rejectedBookings: {
+                              $sum: {
+                                $cond: [{ $eq: ["$status", "rejected"] }, 1, 0],
+                              },
+                            },
+                            expiredBookings: {
+                              $sum: {
+                                $cond: [{ $eq: ["$status", "expired"] }, 1, 0],
+                              },
+                            },
+                          },
+                        },
+                      ],
+                      monthlyBookings: [
+                        {
+                          $match: {
+                            createdAt: { $gte: firstMonth, $lt: nextMonth },
+                          },
+                        },
+                        {
+                          $group: {
+                            _id: {
+                              year: { $year: "$createdAt" },
+                              month: { $month: "$createdAt" },
+                            },
+                            bookings: { $sum: 1 },
+                          },
+                        },
+                      ],
+                      paymentSummary: [
+                        {
+                          $match: {
+                            paymentStatus: {
+                              $in: ["paid", "partially_refunded", "refunded"],
+                            },
+                            stripePaymentIntentId: { $type: "string" },
+                            paidAt: { $type: "date" },
+                            currency: "BDT",
+                          },
+                        },
+                        { $addFields: { netRevenue } },
+                        {
+                          $group: {
+                            _id: "$stripePaymentIntentId",
+                            revenue: { $min: "$netRevenue" },
+                          },
+                        },
+                        {
+                          $group: {
+                            _id: null,
+                            totalRevenue: { $sum: "$revenue" },
+                            successfulPayments: { $sum: 1 },
+                          },
+                        },
+                      ],
+                      monthlyRevenue: [
+                        {
+                          $match: {
+                            paymentStatus: {
+                              $in: ["paid", "partially_refunded", "refunded"],
+                            },
+                            stripePaymentIntentId: { $type: "string" },
+                            paidAt: { $type: "date" },
+                            currency: "BDT",
+                          },
+                        },
+                        { $addFields: { netRevenue } },
+                        {
+                          $group: {
+                            _id: "$stripePaymentIntentId",
+                            paidAt: { $min: "$paidAt" },
+                            revenue: { $min: "$netRevenue" },
+                          },
+                        },
+                        {
+                          $match: {
+                            paidAt: { $gte: firstMonth, $lt: nextMonth },
+                          },
+                        },
+                        {
+                          $group: {
+                            _id: {
+                              year: { $year: "$paidAt" },
+                              month: { $month: "$paidAt" },
+                            },
+                            revenue: { $sum: "$revenue" },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ])
+                .toArray(),
+            ]);
+
+          const users = userOverview?.[0] || {
+            totalUsers: 0,
+            customers: 0,
+            owners: 0,
+            admins: 0,
+          };
+          const vehicles = vehicleOverview?.[0] || {
+            totalVehicles: 0,
+            cars: 0,
+            bikes: 0,
+            approvedVehicles: 0,
+            pendingVehicles: 0,
+            rejectedVehicles: 0,
+          };
+          const bookingData = bookingOverview?.[0] || {};
+          const bookingMetrics = bookingData.metrics?.[0] || {
+            totalBookings: 0,
+            pendingPaymentBookings: 0,
+            pendingBookings: 0,
+            confirmedBookings: 0,
+            completedBookings: 0,
+            rejectedBookings: 0,
+            expiredBookings: 0,
+          };
+          const paymentMetrics = bookingData.paymentSummary?.[0] || {
+            totalRevenue: 0,
+            successfulPayments: 0,
+          };
+          const monthMap = new Map(
+            monthlyPerformance.map((month) => [month.key, month]),
+          );
+          for (const item of bookingData.monthlyBookings || []) {
+            const key = `${item._id.year}-${String(item._id.month).padStart(2, "0")}`;
+            const month = monthMap.get(key);
+            if (month) month.bookings = item.bookings;
+          }
+          for (const item of bookingData.monthlyRevenue || []) {
+            const key = `${item._id.year}-${String(item._id.month).padStart(2, "0")}`;
+            const month = monthMap.get(key);
+            if (month) month.revenue = item.revenue;
+          }
+
+          return res.status(200).json({
+            success: true,
+            data: {
+              metrics: {
+                totalUsers: users.totalUsers,
+                totalVehicles: vehicles.totalVehicles,
+                totalBookings: bookingMetrics.totalBookings,
+                totalRevenue: paymentMetrics.totalRevenue,
+              },
+              breakdown: {
+                customers: users.customers,
+                owners: users.owners,
+                admins: users.admins,
+                cars: vehicles.cars,
+                bikes: vehicles.bikes,
+                approvedVehicles: vehicles.approvedVehicles,
+                pendingVehicles: vehicles.pendingVehicles,
+                rejectedVehicles: vehicles.rejectedVehicles,
+                pendingPaymentBookings: bookingMetrics.pendingPaymentBookings,
+                pendingBookings: bookingMetrics.pendingBookings,
+                confirmedBookings: bookingMetrics.confirmedBookings,
+                completedBookings: bookingMetrics.completedBookings,
+                rejectedBookings: bookingMetrics.rejectedBookings,
+                expiredBookings: bookingMetrics.expiredBookings,
+                successfulPayments: paymentMetrics.successfulPayments,
+              },
+              currency: "BDT",
+              monthlyPerformance,
+            },
+          });
+        } catch (error) {
+          console.error("Admin dashboard aggregation failed:", error);
+          return res.status(500).json({
+            success: false,
+            message: "Failed to load admin dashboard data",
+          });
+        }
+      },
+    );
+
+    const managedUserResponse = (user) => ({
+      _id: user._id.toString(),
+      name: user.name || "",
+      email: user.email || "",
+      image: user.image || "",
+      role: user.role,
+      previousRole: user.role === "blocked" ? user.previousRole || null : null,
+      accountStatus: user.role === "blocked" ? "blocked" : "active",
+      createdAt: user.createdAt || null,
+      blockedAt: user.role === "blocked" ? user.blockedAt || null : null,
+    });
+    const managedUserRoles = ["customer", "owner", "admin"];
+    const userManagementProjection = {
+      _id: 1,
+      name: 1,
+      email: 1,
+      image: 1,
+      role: 1,
+      previousRole: 1,
+      createdAt: 1,
+      blockedAt: 1,
+    };
+
+    app.get(
+      "/api/v1/admin/users",
+      requireAuth,
+      requireRole("admin"),
+      async (req, res) => {
+        try {
+          const parsePositiveInteger = (value, fallback, maximum) => {
+            if (value === undefined) return fallback;
+            if (
+              typeof value !== "string" ||
+              !/^[1-9]\d*$/.test(value) ||
+              !Number.isSafeInteger(Number(value)) ||
+              Number(value) > maximum
+            ) {
+              return null;
+            }
+            return Number(value);
+          };
+          const page = parsePositiveInteger(
+            req.query.page,
+            1,
+            Number.MAX_SAFE_INTEGER,
+          );
+          const limit = parsePositiveInteger(req.query.limit, 20, 100);
+          if (
+            page === null ||
+            limit === null ||
+            (page - 1) * limit > Number.MAX_SAFE_INTEGER
+          ) {
+            return res.status(400).json({
+              success: false,
+              message:
+                "Page must be a positive integer and limit must be between 1 and 100",
+            });
+          }
+
+          const filter = {};
+          if (req.query.role !== undefined) {
+            const validRoles = [...managedUserRoles, "blocked"];
+            if (
+              typeof req.query.role !== "string" ||
+              !validRoles.includes(req.query.role)
+            ) {
+              return res.status(400).json({
+                success: false,
+                message: "Invalid user role filter",
+              });
+            }
+            filter.role = req.query.role;
+          }
+
+          if (req.query.search !== undefined) {
+            if (
+              typeof req.query.search !== "string" ||
+              req.query.search.trim().length > 100
+            ) {
+              return res.status(400).json({
+                success: false,
+                message: "Search must be a string of 100 characters or fewer",
+              });
+            }
+            const search = req.query.search.trim();
+            if (search) {
+              const searchRegex = new RegExp(escapeRegex(search), "i");
+              filter.$or = [
+                { name: searchRegex },
+                { email: searchRegex },
+              ];
+            }
+          }
+
+          const [users, total] = await Promise.all([
+            userCollection
+              .find(filter, { projection: userManagementProjection })
+              .sort({ createdAt: -1, _id: -1 })
+              .skip((page - 1) * limit)
+              .limit(limit)
+              .toArray(),
+            userCollection.countDocuments(filter),
+          ]);
+
+          return res.status(200).json({
+            success: true,
+            data: {
+              users: users.map(managedUserResponse),
+              pagination: {
+                page,
+                limit,
+                total,
+                totalPages: Math.ceil(total / limit),
+              },
+            },
+          });
+        } catch (error) {
+          console.error("Admin user list failed:", error);
+          return res.status(500).json({
+            success: false,
+            message: "Failed to load users",
+          });
+        }
+      },
+    );
+
+    app.patch(
+      "/api/v1/admin/users/:id/role",
+      requireAuth,
+      requireRole("admin"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+          if (!/^[a-f\d]{24}$/i.test(id) || !ObjectId.isValid(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid user ID",
+            });
+          }
+          if (id === req.user.sub) {
+            return res.status(403).json({
+              success: false,
+              message: "You cannot change your own role",
+            });
+          }
+
+          const roleBodySchema = z
+            .object({ role: z.enum(managedUserRoles) })
+            .strict();
+          const parsedBody = roleBodySchema.safeParse(req.body);
+          if (!parsedBody.success) {
+            return res.status(400).json({
+              success: false,
+              message: "A valid customer, owner, or admin role is required",
+            });
+          }
+
+          const targetId = new ObjectId(id);
+          const target = await userCollection.findOne(
+            { _id: targetId },
+            { projection: { role: 1, previousRole: 1 } },
+          );
+          if (!target) {
+            return res.status(404).json({
+              success: false,
+              message: "User not found",
+            });
+          }
+          if (
+            target.role !== "blocked" &&
+            !managedUserRoles.includes(target.role)
+          ) {
+            return res.status(409).json({
+              success: false,
+              message: "This user has an unsupported role",
+            });
+          }
+
+          const requestedRole = parsedBody.data.role;
+          if (
+            target.role === "admin" &&
+            requestedRole !== "admin" &&
+            (await userCollection.countDocuments({ role: "admin" })) <= 1
+          ) {
+            return res.status(409).json({
+              success: false,
+              message: "The last active admin cannot be demoted",
+            });
+          }
+
+          const updateFilter = { _id: targetId, role: target.role };
+          const update =
+            target.role === "blocked"
+              ? { $set: { previousRole: requestedRole, updatedAt: new Date() } }
+              : { $set: { role: requestedRole, updatedAt: new Date() } };
+          if (target.role === "blocked") {
+            updateFilter.previousRole =
+              target.previousRole === undefined
+                ? { $exists: false }
+                : target.previousRole;
+          }
+          const result = await userCollection.updateOne(updateFilter, update);
+          if (result.matchedCount !== 1) {
+            return res.status(409).json({
+              success: false,
+              message: "User role changed; refresh and try again",
+            });
+          }
+
+          const updatedUser = await userCollection.findOne(
+            { _id: targetId },
+            { projection: userManagementProjection },
+          );
+          return res.status(200).json({
+            success: true,
+            message:
+              target.role === "blocked"
+                ? "Role to restore updated successfully"
+                : "User role updated successfully",
+            data: managedUserResponse(updatedUser),
+          });
+        } catch (error) {
+          console.error("Admin user role update failed:", error);
+          return res.status(500).json({
+            success: false,
+            message: "Failed to update user role",
+          });
+        }
+      },
+    );
+
+    app.patch(
+      "/api/v1/admin/users/:id/block",
+      requireAuth,
+      requireRole("admin"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+          if (!/^[a-f\d]{24}$/i.test(id) || !ObjectId.isValid(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid user ID",
+            });
+          }
+          if (id === req.user.sub) {
+            return res.status(403).json({
+              success: false,
+              message: "You cannot block your own account",
+            });
+          }
+
+          const blockBodySchema = z
+            .object({ reason: z.string().trim().max(500).optional() })
+            .strict();
+          const parsedBody = blockBodySchema.safeParse(req.body || {});
+          if (!parsedBody.success) {
+            return res.status(400).json({
+              success: false,
+              message: "Block reason must be 500 characters or fewer",
+            });
+          }
+
+          const targetId = new ObjectId(id);
+          const target = await userCollection.findOne(
+            { _id: targetId },
+            { projection: { role: 1 } },
+          );
+          if (!target) {
+            return res.status(404).json({
+              success: false,
+              message: "User not found",
+            });
+          }
+          if (target.role === "blocked") {
+            return res.status(409).json({
+              success: false,
+              message: "User is already blocked",
+            });
+          }
+          if (!managedUserRoles.includes(target.role)) {
+            return res.status(409).json({
+              success: false,
+              message: "This user has an unsupported role",
+            });
+          }
+          if (
+            target.role === "admin" &&
+            (await userCollection.countDocuments({ role: "admin" })) <= 1
+          ) {
+            return res.status(409).json({
+              success: false,
+              message: "The last active admin cannot be blocked",
+            });
+          }
+
+          const now = new Date();
+          const setFields = {
+            role: "blocked",
+            previousRole: target.role,
+            blockedAt: now,
+            blockedBy: req.user.sub,
+            updatedAt: now,
+          };
+          const reason = parsedBody.data.reason?.trim();
+          if (reason) setFields.blockReason = reason;
+          const result = await userCollection.updateOne(
+            { _id: targetId, role: target.role },
+            { $set: setFields },
+          );
+          if (result.matchedCount !== 1) {
+            return res.status(409).json({
+              success: false,
+              message: "User status changed; refresh and try again",
+            });
+          }
+
+          const updatedUser = await userCollection.findOne(
+            { _id: targetId },
+            { projection: userManagementProjection },
+          );
+          return res.status(200).json({
+            success: true,
+            message: "User blocked successfully",
+            data: managedUserResponse(updatedUser),
+          });
+        } catch (error) {
+          console.error("Admin user block failed:", error);
+          return res.status(500).json({
+            success: false,
+            message: "Failed to block user",
+          });
+        }
+      },
+    );
+
+    app.patch(
+      "/api/v1/admin/users/:id/unblock",
+      requireAuth,
+      requireRole("admin"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+          if (!/^[a-f\d]{24}$/i.test(id) || !ObjectId.isValid(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid user ID",
+            });
+          }
+
+          const targetId = new ObjectId(id);
+          const target = await userCollection.findOne(
+            { _id: targetId },
+            { projection: { role: 1, previousRole: 1 } },
+          );
+          if (!target) {
+            return res.status(404).json({
+              success: false,
+              message: "User not found",
+            });
+          }
+          if (target.role !== "blocked") {
+            return res.status(409).json({
+              success: false,
+              message: "User is not blocked",
+            });
+          }
+          if (!managedUserRoles.includes(target.previousRole)) {
+            return res.status(409).json({
+              success: false,
+              message:
+                "User has no valid previous role; set a restore role before unblocking",
+            });
+          }
+
+          const updateFilter = { _id: targetId, role: "blocked" };
+          updateFilter.previousRole = target.previousRole;
+          const result = await userCollection.updateOne(
+            updateFilter,
+            {
+              $set: { role: target.previousRole, updatedAt: new Date() },
+              $unset: {
+                previousRole: "",
+                blockedAt: "",
+                blockedBy: "",
+                blockReason: "",
+              },
+            },
+          );
+          if (result.matchedCount !== 1) {
+            return res.status(409).json({
+              success: false,
+              message: "User status changed; refresh and try again",
+            });
+          }
+
+          const updatedUser = await userCollection.findOne(
+            { _id: targetId },
+            { projection: userManagementProjection },
+          );
+          return res.status(200).json({
+            success: true,
+            message: "User unblocked successfully",
+            data: managedUserResponse(updatedUser),
+          });
+        } catch (error) {
+          console.error("Admin user unblock failed:", error);
+          return res.status(500).json({
+            success: false,
+            message: "Failed to unblock user",
+          });
+        }
+      },
+    );
+
+    const adminPaymentStatuses = [
+      "unpaid",
+      "paid",
+      "failed",
+      "refunded",
+      "partially_refunded",
+    ];
+    const adminBookingStatuses = [
+      "pending_payment",
+      "pending_owner_approval",
+      "confirmed",
+      "rejected",
+      "expired",
+      "completed",
+    ];
+    const successfulPaymentStatuses = [
+      "paid",
+      "partially_refunded",
+      "refunded",
+    ];
+    const paymentRelatedFilter = {
+      $or: [
+        { paymentStatus: { $exists: true } },
+        { stripeSessionId: { $type: "string" } },
+        { stripePaymentIntentId: { $type: "string" } },
+        { paidAt: { $exists: true } },
+      ],
+    };
+    const paymentIdentityExpression = {
+      $cond: [
+        {
+          $and: [
+            { $eq: [{ $type: "$stripePaymentIntentId" }, "string"] },
+            { $ne: ["$stripePaymentIntentId", ""] },
+          ],
+        },
+        "$stripePaymentIntentId",
+        { $toString: "$_id" },
+      ],
+    };
+    const paymentCurrencyExpression = {
+      $cond: [
+        {
+          $and: [
+            { $eq: [{ $type: "$currency" }, "string"] },
+            { $ne: [{ $trim: { input: "$currency" } }, ""] },
+          ],
+        },
+        { $toUpper: { $trim: { input: "$currency" } } },
+        "UNKNOWN",
+      ],
+    };
+    const netTransactionAmount = {
+      $cond: [
+        { $eq: ["$paymentStatus", "refunded"] },
+        0,
+        {
+          $cond: [
+            {
+              $gt: [
+                {
+                  $subtract: [
+                    { $ifNull: ["$totalAmount", 0] },
+                    {
+                      $cond: [
+                        { $eq: ["$refund.status", "succeeded"] },
+                        { $ifNull: ["$refund.amount", 0] },
+                        0,
+                      ],
+                    },
+                  ],
+                },
+                0,
+              ],
+            },
+            {
+              $subtract: [
+                { $ifNull: ["$totalAmount", 0] },
+                {
+                  $cond: [
+                    { $eq: ["$refund.status", "succeeded"] },
+                    { $ifNull: ["$refund.amount", 0] },
+                    0,
+                  ],
+                },
+              ],
+            },
+            0,
+          ],
+        },
+      ],
+    };
+    const verifiedPaymentFilter = {
+      paymentStatus: { $in: successfulPaymentStatuses },
+      stripePaymentIntentId: { $type: "string" },
+      paidAt: { $type: "date" },
+    };
+
+    app.get(
+      "/api/v1/admin/payments",
+      requireAuth,
+      requireRole("admin"),
+      async (req, res) => {
+        try {
+          const parsePositiveInteger = (value, fallback, maximum) => {
+            if (value === undefined) return fallback;
+            if (
+              typeof value !== "string" ||
+              !/^[1-9]\d*$/.test(value) ||
+              !Number.isSafeInteger(Number(value)) ||
+              Number(value) > maximum
+            ) {
+              return null;
+            }
+            return Number(value);
+          };
+          const page = parsePositiveInteger(
+            req.query.page,
+            1,
+            Number.MAX_SAFE_INTEGER,
+          );
+          const limit = parsePositiveInteger(req.query.limit, 20, 100);
+          if (
+            page === null ||
+            limit === null ||
+            (page - 1) * limit > Number.MAX_SAFE_INTEGER
+          ) {
+            return res.status(400).json({
+              success: false,
+              message:
+                "Page must be a positive integer and limit must be between 1 and 100",
+            });
+          }
+
+          const listConditions = [];
+          if (req.query.paymentStatus !== undefined) {
+            if (
+              typeof req.query.paymentStatus !== "string" ||
+              !adminPaymentStatuses.includes(req.query.paymentStatus)
+            ) {
+              return res.status(400).json({
+                success: false,
+                message: "Invalid payment status filter",
+              });
+            }
+            listConditions.push({
+              paymentStatus: req.query.paymentStatus,
+            });
+          }
+          if (req.query.bookingStatus !== undefined) {
+            if (
+              typeof req.query.bookingStatus !== "string" ||
+              !adminBookingStatuses.includes(req.query.bookingStatus)
+            ) {
+              return res.status(400).json({
+                success: false,
+                message: "Invalid booking status filter",
+              });
+            }
+            listConditions.push({ status: req.query.bookingStatus });
+          }
+          if (req.query.currency !== undefined) {
+            if (
+              typeof req.query.currency !== "string" ||
+              !/^[A-Za-z]{3}$/.test(req.query.currency)
+            ) {
+              return res.status(400).json({
+                success: false,
+                message: "Currency must be a three-letter code",
+              });
+            }
+            listConditions.push({
+              currency: req.query.currency.toUpperCase(),
+            });
+          }
+
+          let fromDate;
+          let toDate;
+          if (req.query.fromDate !== undefined) {
+            if (!isValidDateOnly(req.query.fromDate)) {
+              return res.status(400).json({
+                success: false,
+                message: "fromDate must use YYYY-MM-DD format",
+              });
+            }
+            fromDate = req.query.fromDate;
+          }
+          if (req.query.toDate !== undefined) {
+            if (!isValidDateOnly(req.query.toDate)) {
+              return res.status(400).json({
+                success: false,
+                message: "toDate must use YYYY-MM-DD format",
+              });
+            }
+            toDate = req.query.toDate;
+          }
+          if (fromDate && toDate && fromDate > toDate) {
+            return res.status(400).json({
+              success: false,
+              message: "fromDate cannot be after toDate",
+            });
+          }
+          if (fromDate || toDate) {
+            const paidAtRange = { $type: "date" };
+            if (fromDate) {
+              paidAtRange.$gte = new Date(`${fromDate}T00:00:00.000Z`);
+            }
+            if (toDate) {
+              const exclusiveEnd = new Date(`${toDate}T00:00:00.000Z`);
+              exclusiveEnd.setUTCDate(exclusiveEnd.getUTCDate() + 1);
+              paidAtRange.$lt = exclusiveEnd;
+            }
+            listConditions.push({ paidAt: paidAtRange });
+          }
+
+          if (req.query.search !== undefined) {
+            if (
+              typeof req.query.search !== "string" ||
+              req.query.search.trim().length > 160
+            ) {
+              return res.status(400).json({
+                success: false,
+                message: "Search must be a string of 160 characters or fewer",
+              });
+            }
+            const search = req.query.search.trim();
+            if (search) {
+              const searchRegex = escapeRegex(search);
+              listConditions.push({
+                $or: [
+                  {
+                    $expr: {
+                      $regexMatch: {
+                        input: { $toString: "$_id" },
+                        regex: searchRegex,
+                        options: "i",
+                      },
+                    },
+                  },
+                  {
+                    stripePaymentIntentId: {
+                      $regex: searchRegex,
+                      $options: "i",
+                    },
+                  },
+                  {
+                    stripeSessionId: {
+                      $regex: searchRegex,
+                      $options: "i",
+                    },
+                  },
+                ],
+              });
+            }
+          }
+
+          const results = await bookingCollection
+            .aggregate([
+              { $match: paymentRelatedFilter },
+              {
+                $facet: {
+                  counts: [
+                    {
+                      $group: {
+                        _id: null,
+                        totalTransactions: { $sum: 1 },
+                        pendingPayments: {
+                          $sum: {
+                            $cond: [
+                              {
+                                $and: [
+                                  { $eq: ["$paymentStatus", "unpaid"] },
+                                  { $eq: ["$status", "pending_payment"] },
+                                ],
+                              },
+                              1,
+                              0,
+                            ],
+                          },
+                        },
+                        failedPayments: {
+                          $sum: {
+                            $cond: [
+                              { $eq: ["$paymentStatus", "failed"] },
+                              1,
+                              0,
+                            ],
+                          },
+                        },
+                      },
+                    },
+                  ],
+                  successfulPayments: [
+                    { $match: verifiedPaymentFilter },
+                    {
+                      $addFields: {
+                        paymentIdentity: paymentIdentityExpression,
+                      },
+                    },
+                    { $group: { _id: "$paymentIdentity" } },
+                    { $count: "count" },
+                  ],
+                  revenueByCurrency: [
+                    { $match: verifiedPaymentFilter },
+                    {
+                      $addFields: {
+                        paymentIdentity: paymentIdentityExpression,
+                        normalizedCurrency: paymentCurrencyExpression,
+                        netRevenue: netTransactionAmount,
+                      },
+                    },
+                    {
+                      $group: {
+                        _id: "$paymentIdentity",
+                        currency: { $first: "$normalizedCurrency" },
+                        revenue: { $min: "$netRevenue" },
+                      },
+                    },
+                    {
+                      $group: {
+                        _id: "$currency",
+                        total: { $sum: "$revenue" },
+                      },
+                    },
+                    { $sort: { _id: 1 } },
+                  ],
+                  availableCurrencies: [
+                    {
+                      $match: {
+                        currency: { $type: "string" },
+                      },
+                    },
+                    {
+                      $group: {
+                        _id: paymentCurrencyExpression,
+                      },
+                    },
+                    { $sort: { _id: 1 } },
+                  ],
+                  filteredItems: [
+                    ...(listConditions.length
+                      ? [{ $match: { $and: listConditions } }]
+                      : []),
+                    {
+                      $addFields: {
+                        activityAt: {
+                          $ifNull: [
+                            "$paidAt",
+                            { $ifNull: ["$updatedAt", "$createdAt"] },
+                          ],
+                        },
+                      },
+                    },
+                    { $sort: { activityAt: -1, _id: -1 } },
+                    { $skip: (page - 1) * limit },
+                    { $limit: limit },
+                    {
+                      $lookup: {
+                        from: "vehicle",
+                        localField: "vehicleId",
+                        foreignField: "_id",
+                        as: "vehicle",
+                      },
+                    },
+                    {
+                      $unwind: {
+                        path: "$vehicle",
+                        preserveNullAndEmptyArrays: true,
+                      },
+                    },
+                    {
+                      $lookup: {
+                        from: "user",
+                        let: { customerId: { $toString: "$customerId" } },
+                        pipeline: [
+                          {
+                            $match: {
+                              $expr: {
+                                $eq: [
+                                  { $toString: "$_id" },
+                                  "$$customerId",
+                                ],
+                              },
+                            },
+                          },
+                          {
+                            $project: {
+                              _id: 1,
+                              name: 1,
+                              email: 1,
+                            },
+                          },
+                        ],
+                        as: "customer",
+                      },
+                    },
+                    {
+                      $unwind: {
+                        path: "$customer",
+                        preserveNullAndEmptyArrays: true,
+                      },
+                    },
+                    {
+                      $project: {
+                        _id: 1,
+                        vehicleId: 1,
+                        startDate: 1,
+                        endDate: 1,
+                        rentalDays: 1,
+                        pricePerDay: 1,
+                        totalAmount: 1,
+                        currency: 1,
+                        status: 1,
+                        paymentStatus: 1,
+                        stripeSessionId: 1,
+                        stripePaymentIntentId: 1,
+                        paidAt: 1,
+                        createdAt: 1,
+                        updatedAt: 1,
+                        refund: {
+                          status: "$refund.status",
+                          amount: "$refund.amount",
+                          currency: "$refund.currency",
+                        },
+                        customer: {
+                          name: "$customer.name",
+                          email: "$customer.email",
+                        },
+                        vehicle: {
+                          $cond: [
+                            { $ifNull: ["$vehicle._id", false] },
+                            {
+                              brand: "$vehicle.brand",
+                              model: "$vehicle.model",
+                              vehicleType: "$vehicle.vehicleType",
+                              image: {
+                                $cond: [
+                                  { $isArray: "$vehicle.images" },
+                                  {
+                                    $arrayElemAt: ["$vehicle.images", 0],
+                                  },
+                                  null,
+                                ],
+                              },
+                            },
+                            null,
+                          ],
+                        },
+                      },
+                    },
+                  ],
+                  filteredTotal: [
+                    ...(listConditions.length
+                      ? [{ $match: { $and: listConditions } }]
+                      : []),
+                    { $count: "count" },
+                  ],
+                },
+              },
+            ])
+            .toArray();
+
+          const aggregate = results[0] || {};
+          const summary = aggregate.counts?.[0] || {
+            totalTransactions: 0,
+            pendingPayments: 0,
+            failedPayments: 0,
+          };
+          const revenueByCurrency = (aggregate.revenueByCurrency || []).map(
+            (item) => ({
+              currency: item._id,
+              amount: item.total,
+            }),
+          );
+          const bdtRevenue =
+            revenueByCurrency.find((item) => item.currency === "BDT")?.amount ||
+            0;
+          const total = aggregate.filteredTotal?.[0]?.count || 0;
+
+          return res.status(200).json({
+            success: true,
+            data: {
+              summary: {
+                totalTransactions: summary.totalTransactions || 0,
+                successfulPayments: aggregate.successfulPayments?.[0]?.count || 0,
+                pendingPayments: summary.pendingPayments || 0,
+                failedPayments: summary.failedPayments || 0,
+                totalCollectedRevenue: bdtRevenue,
+                currency: "BDT",
+                revenueByCurrency,
+                availableCurrencies: (aggregate.availableCurrencies || [])
+                  .map((item) => item._id)
+                  .filter((currency) => /^[A-Z]{3}$/.test(currency)),
+              },
+              transactions: aggregate.filteredItems || [],
+              pagination: {
+                page,
+                limit,
+                total,
+                totalPages: Math.ceil(total / limit),
+              },
+            },
+          });
+        } catch (error) {
+          console.error("Admin transactions list failed:", error);
+          return res.status(500).json({
+            success: false,
+            message: "Failed to load payment transactions",
+          });
+        }
+      },
+    );
+
+    app.get(
+      "/api/v1/admin/payments/:bookingId",
+      requireAuth,
+      requireRole("admin"),
+      async (req, res) => {
+        try {
+          const { bookingId } = req.params;
+          if (!/^[a-f\d]{24}$/i.test(bookingId) || !ObjectId.isValid(bookingId)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid booking ID",
+            });
+          }
+          const booking = await bookingCollection.findOne(
+            { _id: new ObjectId(bookingId) },
+            {
+              projection: {
+                vehicleId: 1,
+                customerId: 1,
+                startDate: 1,
+                endDate: 1,
+                rentalDays: 1,
+                pricePerDay: 1,
+                totalAmount: 1,
+                currency: 1,
+                status: 1,
+                paymentStatus: 1,
+                stripeSessionId: 1,
+                stripePaymentIntentId: 1,
+                paidAt: 1,
+                createdAt: 1,
+                updatedAt: 1,
+                refund: {
+                  status: 1,
+                  amount: 1,
+                  currency: 1,
+                  stripeRefundId: 1,
+                  reason: 1,
+                  failureReason: 1,
+                  requestedAt: 1,
+                  completedAt: 1,
+                },
+              },
+            },
+          );
+          if (!booking) {
+            return res.status(404).json({
+              success: false,
+              message: "Payment transaction not found",
+            });
+          }
+
+          const customerObjectId =
+            typeof booking.customerId === "string" &&
+            /^[a-f\d]{24}$/i.test(booking.customerId)
+              ? new ObjectId(booking.customerId)
+              : booking.customerId instanceof ObjectId
+                ? booking.customerId
+                : null;
+          const [customer, vehicle] = await Promise.all([
+            customerObjectId
+              ? userCollection.findOne(
+                  { _id: customerObjectId },
+                  { projection: { name: 1, email: 1 } },
+                )
+              : null,
+            booking.vehicleId
+              ? vehicleCollection.findOne(
+                  { _id: booking.vehicleId },
+                  {
+                    projection: {
+                      brand: 1,
+                      model: 1,
+                      vehicleType: 1,
+                      images: 1,
+                      _id: 1,
+                    },
+                  },
+                )
+              : null,
+          ]);
+
+          return res.status(200).json({
+            success: true,
+            data: {
+              _id: booking._id,
+              vehicleId: booking.vehicleId || null,
+              customerId:
+                typeof booking.customerId === "string"
+                  ? booking.customerId
+                  : booking.customerId?.toString?.() || null,
+              startDate: booking.startDate || null,
+              endDate: booking.endDate || null,
+              rentalDays: booking.rentalDays ?? null,
+              pricePerDay: booking.pricePerDay ?? null,
+              totalAmount: booking.totalAmount ?? null,
+              currency: booking.currency || null,
+              status: booking.status || null,
+              paymentStatus: booking.paymentStatus || null,
+              stripeSessionId: booking.stripeSessionId || null,
+              stripePaymentIntentId: booking.stripePaymentIntentId || null,
+              paidAt: booking.paidAt || null,
+              createdAt: booking.createdAt || null,
+              updatedAt: booking.updatedAt || null,
+              refund: booking.refund
+                ? {
+                    status: booking.refund.status || null,
+                    amount: booking.refund.amount ?? null,
+                    currency: booking.refund.currency || null,
+                    stripeRefundId: booking.refund.stripeRefundId || null,
+                    reason: booking.refund.reason || null,
+                    failureReason: booking.refund.failureReason || null,
+                    requestedAt: booking.refund.requestedAt || null,
+                    completedAt: booking.refund.completedAt || null,
+                  }
+                : null,
+              customer: customer
+                ? {
+                    _id: customer._id,
+                    name: customer.name || "",
+                    email: customer.email || "",
+                  }
+                : null,
+              vehicle: vehicle
+                ? {
+                    _id: vehicle._id,
+                    brand: vehicle.brand || "",
+                    model: vehicle.model || "",
+                    vehicleType: vehicle.vehicleType || null,
+                    images: Array.isArray(vehicle.images) ? vehicle.images : [],
+                  }
+                : null,
+            },
+          });
+        } catch (error) {
+          console.error("Admin transaction details failed:", error);
+          return res.status(500).json({
+            success: false,
+            message: "Failed to load payment transaction",
+          });
+        }
+      },
+    );
+
     app.get("/api/v1/vehicles/:id", requireAuth, async (req, res, next) => {
       try {
         const { id } = req.params;
@@ -1864,11 +3450,30 @@ async function run() {
 
     app.get("/api/v1/bookings", requireAuth, async (req, res) => {
       try {
-        const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
-        const limit = Math.min(
-          100,
-          Math.max(1, Number.parseInt(req.query.limit, 10) || 20),
-        );
+        const parsePositiveInteger = (value, fallback, maximum) => {
+          if (value === undefined) return fallback;
+          if (
+            typeof value !== "string" ||
+            !/^[1-9]\d*$/.test(value) ||
+            !Number.isSafeInteger(Number(value)) ||
+            Number(value) > maximum
+          ) {
+            return null;
+          }
+          return Number(value);
+        };
+        const page = parsePositiveInteger(req.query.page, 1, Number.MAX_SAFE_INTEGER);
+        const limit = parsePositiveInteger(req.query.limit, 20, 100);
+        if (
+          page === null ||
+          limit === null ||
+          (page - 1) * limit > Number.MAX_SAFE_INTEGER
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: "Page must be a positive integer and limit must be between 1 and 100",
+          });
+        }
         const filter = {};
 
         if (req.user.role === "customer") {
@@ -1932,8 +3537,127 @@ async function run() {
               : req.query.refundStatus;
         }
 
+        const customerItemPipeline =
+          req.user.role === "customer"
+            ? []
+            : [
+                {
+                  $lookup: {
+                    from: "user",
+                    let: { customerId: "$customerId" },
+                    pipeline: [
+                      {
+                        $match: {
+                          $expr: {
+                            $eq: [{ $toString: "$_id" }, "$$customerId"],
+                          },
+                        },
+                      },
+                      {
+                        $project: {
+                          _id: 0,
+                          name: 1,
+                          email: 1,
+                        },
+                      },
+                    ],
+                    as: "customer",
+                  },
+                },
+                {
+                  $unwind: {
+                    path: "$customer",
+                    preserveNullAndEmptyArrays: true,
+                  },
+                },
+              ];
+        const customerItemProjection = {
+          _id: 1,
+          vehicleId: 1,
+          startDate: 1,
+          endDate: 1,
+          rentalDays: 1,
+          pricePerDay: 1,
+          totalAmount: 1,
+          currency: 1,
+          status: 1,
+          paymentStatus: 1,
+          paidAt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+          refund: {
+            status: "$refund.status",
+            amount: "$refund.amount",
+            currency: "$refund.currency",
+            requestedAt: "$refund.requestedAt",
+            completedAt: "$refund.completedAt",
+          },
+          vehicle: {
+            $cond: [
+              { $ifNull: ["$vehicle._id", false] },
+              {
+                _id: "$vehicle._id",
+                brand: "$vehicle.brand",
+                model: "$vehicle.model",
+                vehicleType: "$vehicle.vehicleType",
+                year: "$vehicle.year",
+                images: "$vehicle.images",
+                location: "$vehicle.location",
+              },
+              null,
+            ],
+          },
+        };
+        const bookingItemProjection =
+          req.user.role === "customer"
+            ? customerItemProjection
+            : {
+                _id: 1,
+                vehicleId: 1,
+                startDate: 1,
+                endDate: 1,
+                rentalDays: 1,
+                pricePerDay: 1,
+                totalAmount: 1,
+                currency: 1,
+                status: 1,
+                paymentStatus: 1,
+                paymentReviewStatus: 1,
+                paidAt: 1,
+                holdExpiresAt: 1,
+                createdAt: 1,
+                updatedAt: 1,
+                refund: {
+                  status: "$refund.status",
+                  amount: "$refund.amount",
+                  currency: "$refund.currency",
+                  reason: "$refund.reason",
+                  requestedAt: "$refund.requestedAt",
+                  completedAt: "$refund.completedAt",
+                  failureReason: "$refund.failureReason",
+                  attempt: "$refund.attempt",
+                },
+                vehicle: {
+                  _id: "$vehicle._id",
+                  brand: "$vehicle.brand",
+                  model: "$vehicle.model",
+                  vehicleType: "$vehicle.vehicleType",
+                  year: "$vehicle.year",
+                  images: "$vehicle.images",
+                  location: "$vehicle.location",
+                },
+                customer: {
+                  name: "$customer.name",
+                  email: "$customer.email",
+                },
+              };
+        const preLookupMatchStages =
+          req.user.role === "customer" ? [{ $match: filter }] : [];
+        const postLookupMatchStages =
+          req.user.role === "customer" ? [] : [{ $match: filter }];
         const results = await bookingCollection
           .aggregate([
+            ...preLookupMatchStages,
             {
               $lookup: {
                 from: "vehicle",
@@ -1948,81 +3672,15 @@ async function run() {
                 preserveNullAndEmptyArrays: true,
               },
             },
-            { $match: filter },
+            ...postLookupMatchStages,
             { $sort: { createdAt: -1, _id: -1 } },
             {
               $facet: {
                 items: [
                   { $skip: (page - 1) * limit },
                   { $limit: limit },
-                  {
-                    $lookup: {
-                      from: "user",
-                      let: { customerId: "$customerId" },
-                      pipeline: [
-                        {
-                          $match: {
-                            $expr: {
-                              $eq: [{ $toString: "$_id" }, "$$customerId"],
-                            },
-                          },
-                        },
-                        {
-                          $project: {
-                            _id: 0,
-                            name: 1,
-                            email: 1,
-                          },
-                        },
-                      ],
-                      as: "customer",
-                    },
-                  },
-                  {
-                    $unwind: {
-                      path: "$customer",
-                      preserveNullAndEmptyArrays: true,
-                    },
-                  },
-                  {
-                    $project: {
-                      _id: 1,
-                      vehicleId: 1,
-                      startDate: 1,
-                      endDate: 1,
-                      rentalDays: 1,
-                      pricePerDay: 1,
-                      totalAmount: 1,
-                      currency: 1,
-                      status: 1,
-                      paymentStatus: 1,
-                      paymentReviewStatus: 1,
-                      paidAt: 1,
-                      holdExpiresAt: 1,
-                      createdAt: 1,
-                      updatedAt: 1,
-                      refund: {
-                        status: "$refund.status",
-                        amount: "$refund.amount",
-                        currency: "$refund.currency",
-                        reason: "$refund.reason",
-                        requestedAt: "$refund.requestedAt",
-                        completedAt: "$refund.completedAt",
-                        failureReason: "$refund.failureReason",
-                        attempt: "$refund.attempt",
-                      },
-                      vehicle: {
-                        _id: "$vehicle._id",
-                        brand: "$vehicle.brand",
-                        model: "$vehicle.model",
-                        images: "$vehicle.images",
-                      },
-                      customer: {
-                        name: "$customer.name",
-                        email: "$customer.email",
-                      },
-                    },
-                  },
+                  ...customerItemPipeline,
+                  { $project: bookingItemProjection },
                 ],
                 total: [{ $count: "count" }],
               },
@@ -2085,41 +3743,74 @@ async function run() {
           });
         }
 
-        const customer = ObjectId.isValid(booking.customerId)
+        const customer =
+          req.user.role !== "customer" && ObjectId.isValid(booking.customerId)
           ? await userCollection.findOne(
               { _id: new ObjectId(booking.customerId) },
               { projection: { name: 1, email: 1 } },
             )
           : null;
         const safeBooking = safeBookingResponse(booking);
+        const customerBooking = {
+          _id: booking._id,
+          vehicleId: booking.vehicleId,
+          startDate: booking.startDate,
+          endDate: booking.endDate,
+          rentalDays: booking.rentalDays,
+          pricePerDay: booking.pricePerDay,
+          totalAmount: booking.totalAmount,
+          currency: booking.currency,
+          status: booking.status,
+          paymentStatus: booking.paymentStatus,
+          paidAt: booking.paidAt,
+          createdAt: booking.createdAt,
+          updatedAt: booking.updatedAt,
+        };
 
         return res.status(200).json({
           success: true,
           data: {
-            ...safeBooking,
+            ...(req.user.role === "customer" ? customerBooking : safeBooking),
             vehicle: vehicle
               ? {
                   _id: vehicle._id,
                   brand: vehicle.brand,
                   model: vehicle.model,
+                  vehicleType: vehicle.vehicleType,
+                  year: vehicle.year,
                   images: vehicle.images,
+                  location: vehicle.location,
                 }
               : null,
-            customer: customer
-              ? { name: customer.name, email: customer.email }
-              : null,
-            refund: booking.refund
+            ...(req.user.role === "customer"
               ? {
-                  status: booking.refund.status,
-                  amount: booking.refund.amount,
-                  currency: booking.refund.currency,
-                  reason: booking.refund.reason,
-                  requestedAt: booking.refund.requestedAt,
-                  completedAt: booking.refund.completedAt,
-                  failureReason: booking.refund.failureReason,
-                  attempt: booking.refund.attempt,
+                  refund: booking.refund
+                    ? {
+                        status: booking.refund.status,
+                        amount: booking.refund.amount,
+                        currency: booking.refund.currency,
+                        requestedAt: booking.refund.requestedAt,
+                        completedAt: booking.refund.completedAt,
+                      }
+                    : null,
                 }
-              : null,
+              : {
+                  customer: customer
+                    ? { name: customer.name, email: customer.email }
+                    : null,
+                  refund: booking.refund
+                    ? {
+                        status: booking.refund.status,
+                        amount: booking.refund.amount,
+                        currency: booking.refund.currency,
+                        reason: booking.refund.reason,
+                        requestedAt: booking.refund.requestedAt,
+                        completedAt: booking.refund.completedAt,
+                        failureReason: booking.refund.failureReason,
+                        attempt: booking.refund.attempt,
+                      }
+                    : null,
+                }),
           },
         });
       } catch (error) {
