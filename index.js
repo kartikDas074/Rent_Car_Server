@@ -220,7 +220,10 @@ async function run() {
             checkoutSession.status !== "complete" ||
             checkoutSession.payment_status !== "paid"
           ) {
-            throw new ApiError(409, "Checkout Session is not verified for booking");
+            throw new ApiError(
+              409,
+              "Checkout Session is not verified for booking",
+            );
           }
 
           if (
@@ -237,7 +240,10 @@ async function run() {
               ? checkoutSession.payment_intent
               : checkoutSession.payment_intent?.id;
           if (!paymentIntentId) {
-            throw new ApiError(409, "Verified Checkout Session has no PaymentIntent");
+            throw new ApiError(
+              409,
+              "Verified Checkout Session has no PaymentIntent",
+            );
           }
 
           const eligiblePendingPayment =
@@ -386,10 +392,9 @@ async function run() {
           {
             $set: {
               "refund.status": "failed",
-              "refund.failureReason": String(error.message || "Stripe refund failed").slice(
-                0,
-                300,
-              ),
+              "refund.failureReason": String(
+                error.message || "Stripe refund failed",
+              ).slice(0, 300),
               "refund.completedAt": null,
               paymentReviewStatus: "refund_required",
               updatedAt: new Date(),
@@ -431,9 +436,7 @@ async function run() {
         "refund.status": refundStatus,
         "refund.completedAt": refundStatus === "succeeded" ? now : null,
         "refund.failureReason":
-          refundStatus === "failed"
-            ? "Stripe reported a failed refund"
-            : null,
+          refundStatus === "failed" ? "Stripe reported a failed refund" : null,
         updatedAt: now,
       };
       if (refundStatus === "failed") {
@@ -463,20 +466,14 @@ async function run() {
       const updatedBooking = await bookingCollection.findOne({
         _id: booking._id,
       });
-      if (
-        !updatedBooking ||
-        updatedBooking.refund?.attempt !== attempt
-      ) {
+      if (!updatedBooking || updatedBooking.refund?.attempt !== attempt) {
         throw new ApiError(409, "Refund attempt was superseded");
       }
       if (
         updatedBooking.refund?.status === "failed" ||
         updatedBooking.paymentStatus === "partially_refunded"
       ) {
-        throw new ApiError(
-          502,
-          "Stripe refund requires administrative review",
-        );
+        throw new ApiError(502, "Stripe refund requires administrative review");
       }
       return updatedBooking;
     };
@@ -652,10 +649,7 @@ async function run() {
               session.status === "expired";
             const failedEvent =
               event.type === "checkout.session.async_payment_failed";
-            if (
-              event.type === "checkout.session.expired" &&
-              !expiredEvent
-            ) {
+            if (event.type === "checkout.session.expired" && !expiredEvent) {
               return res.status(500).json({ received: false });
             }
 
@@ -690,7 +684,9 @@ async function run() {
                   current?.paymentStatus === "paid" ||
                   current?.status === "expired"
                 ) {
-                  return res.status(200).json({ received: true, ignored: true });
+                  return res
+                    .status(200)
+                    .json({ received: true, ignored: true });
                 }
                 return res.status(409).json({ received: false });
               }
@@ -755,9 +751,7 @@ async function run() {
               amount: eventObject.amount,
               currency: eventObject.currency,
               status:
-                event.type === "refund.failed"
-                  ? "failed"
-                  : eventObject.status,
+                event.type === "refund.failed" ? "failed" : eventObject.status,
               failureReason: eventObject.failure_reason || null,
               paymentIntentId,
               metadata: eventObject.metadata || {},
@@ -793,7 +787,8 @@ async function run() {
           const bookingAmountMinor = toStripeMinorUnits(booking.totalAmount);
           const currencyMatches =
             typeof booking.currency === "string" &&
-            refundInfo.currency?.toUpperCase() === booking.currency.toUpperCase();
+            refundInfo.currency?.toUpperCase() ===
+              booking.currency.toUpperCase();
           if (
             !Number.isSafeInteger(amountMinor) ||
             amountMinor < 0 ||
@@ -842,9 +837,7 @@ async function run() {
               "owner_rejected",
             "refund.requestedAt":
               booking.refund?.requestedAt ||
-              (refundInfo.created
-                ? new Date(refundInfo.created * 1000)
-                : now),
+              (refundInfo.created ? new Date(refundInfo.created * 1000) : now),
             "refund.completedAt":
               stripeRefundStatus === "succeeded" ? now : null,
             "refund.failureReason":
@@ -881,13 +874,10 @@ async function run() {
             updateFilter.paymentStatus = { $ne: "refunded" };
           }
 
-          const updateResult = await bookingCollection.updateOne(
-            updateFilter,
-            {
-              $set: refundSet,
-              $addToSet: { stripeEventIds: event.id },
-            },
-          );
+          const updateResult = await bookingCollection.updateOne(updateFilter, {
+            $set: refundSet,
+            $addToSet: { stripeEventIds: event.id },
+          });
           if (updateResult.matchedCount !== 1) {
             const current = await bookingCollection.findOne(
               { _id: booking._id },
@@ -972,6 +962,295 @@ async function run() {
       },
     );
 
+    app.patch(
+      "/api/v1/vehicles/:id",
+      requireAuth,
+      requireRole("owner", "admin"),
+      async (req, res) => {
+        try {
+          const { id } = req.params;
+
+          if (!ObjectId.isValid(id)) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid vehicle ID",
+            });
+          }
+
+          const filter = {
+            _id: new ObjectId(id),
+          };
+
+          // Owner can update only their own vehicle
+          if (req.user.role === "owner") {
+            filter.ownerId = req.user.sub;
+          }
+
+          const vehicle = await vehicleCollection.findOne(filter);
+
+          if (!vehicle) {
+            return res.status(404).json({
+              success: false,
+              message: "Vehicle not found or you do not have permission",
+            });
+          }
+
+          if (
+            !req.body ||
+            typeof req.body !== "object" ||
+            Array.isArray(req.body)
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Vehicle updates must be a JSON object",
+            });
+          }
+
+          const editableFields = [
+            "vehicleType",
+            "brand",
+            "model",
+            "year",
+            "description",
+            "images",
+            "fuelType",
+            "transmission",
+            "seatingCapacity",
+            "engineCapacity",
+            "pricePerDay",
+            "location",
+            "withDriver",
+            "registrationNumber",
+          ];
+          const mergedVehicle = {};
+          for (const field of editableFields) {
+            if (Object.prototype.hasOwnProperty.call(vehicle, field)) {
+              mergedVehicle[field] = vehicle[field];
+            }
+            if (Object.prototype.hasOwnProperty.call(req.body, field)) {
+              mergedVehicle[field] = req.body[field];
+            }
+          }
+          if (
+            req.body.location &&
+            typeof req.body.location === "object" &&
+            !Array.isArray(req.body.location)
+          ) {
+            mergedVehicle.location = {
+              ...(vehicle.location || {}),
+              ...req.body.location,
+            };
+          }
+
+          const result = vehicleSchema.safeParse(mergedVehicle);
+          if (!result.success) {
+            return res.status(400).json({
+              success: false,
+              message: "Validation failed",
+              errors: result.error.issues.map((issue) => ({
+                field: issue.path.join("."),
+                message: issue.message,
+              })),
+            });
+          }
+
+          const updatedData = {
+            ...result.data,
+            status: "approved",
+            updatedAt: new Date(),
+          };
+          const unsetData = {};
+          if (result.data.vehicleType === "car") {
+            delete updatedData.engineCapacity;
+            unsetData.engineCapacity = "";
+          } else {
+            delete updatedData.seatingCapacity;
+            unsetData.seatingCapacity = "";
+          }
+          if (!result.data.registrationNumber?.trim()) {
+            delete updatedData.registrationNumber;
+            unsetData.registrationNumber = "";
+          }
+
+          const update = { $set: updatedData };
+          if (Object.keys(unsetData).length) {
+            update.$unset = unsetData;
+          }
+          const updateResult = await vehicleCollection.updateOne(filter, update);
+
+          if (updateResult.matchedCount === 0) {
+            return res.status(404).json({
+              success: false,
+              message: "Vehicle not found",
+            });
+          }
+
+          const updatedVehicle = await vehicleCollection.findOne(filter);
+
+          return res.status(200).json({
+            success: true,
+            message: "Vehicle updated successfully",
+            data: updatedVehicle,
+          });
+        } catch (error) {
+          console.error("Update vehicle error:", error);
+
+          return res.status(500).json({
+            success: false,
+            message: "Failed to update vehicle",
+          });
+        }
+      },
+    );
+    app.delete(
+  "/api/v1/vehicles/:id",
+  requireAuth,
+  requireRole("owner", "admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid vehicle ID",
+        });
+      }
+
+      const filter = {
+        _id: new ObjectId(id),
+      };
+
+      // Owner can delete only their own vehicle
+      if (req.user.role === "owner") {
+        filter.ownerId = req.user.sub;
+      }
+
+      const vehicle = await vehicleCollection.findOne(filter);
+
+      if (!vehicle) {
+        return res.status(404).json({
+          success: false,
+          message: "Vehicle not found or you do not have permission",
+        });
+      }
+
+      // Prevent deletion if active bookings exist
+      const activeBooking = await bookingCollection.findOne({
+        vehicleId: new ObjectId(id),
+        $or: [
+          {
+            status: { $in: ["pending_owner_approval", "confirmed"] },
+          },
+          {
+            status: "pending_payment",
+            holdExpiresAt: { $gt: new Date() },
+          },
+          {
+            paymentStatus: { $in: ["paid", "partially_refunded"] },
+            $or: [
+              { paymentReviewStatus: { $in: ["refund_pending", "refund_required", "refund_amount_mismatch"] } },
+              { "refund.status": { $in: ["pending", "failed"] } },
+            ],
+          },
+        ],
+      });
+
+      if (activeBooking) {
+        return res.status(409).json({
+          success: false,
+          message: "Vehicle cannot be deleted because it has active bookings",
+        });
+      }
+
+      const deleteSession = client.startSession();
+      let deleteResult;
+      try {
+        await deleteSession.withTransaction(async () => {
+          const lock = await vehicleCollection.updateOne(
+            filter,
+            {
+              $inc: { bookingVersion: 1 },
+              $set: { updatedAt: new Date() },
+            },
+            { session: deleteSession },
+          );
+          if (lock.matchedCount !== 1) {
+            throw new ApiError(404, "Vehicle not found");
+          }
+
+          const stillBlocked = await bookingCollection.findOne(
+            {
+              vehicleId: new ObjectId(id),
+              $or: [
+                {
+                  status: { $in: ["pending_owner_approval", "confirmed"] },
+                },
+                {
+                  status: "pending_payment",
+                  holdExpiresAt: { $gt: new Date() },
+                },
+                {
+                  paymentStatus: { $in: ["paid", "partially_refunded"] },
+                  $or: [
+                    {
+                      paymentReviewStatus: {
+                        $in: [
+                          "refund_pending",
+                          "refund_required",
+                          "refund_amount_mismatch",
+                        ],
+                      },
+                    },
+                    { "refund.status": { $in: ["pending", "failed"] } },
+                  ],
+                },
+              ],
+            },
+            { session: deleteSession, projection: { _id: 1 } },
+          );
+          if (stillBlocked) {
+            throw new ApiError(
+              409,
+              "Vehicle cannot be deleted while active bookings or unresolved payment/refund obligations exist",
+            );
+          }
+
+          deleteResult = await vehicleCollection.deleteOne(filter, {
+            session: deleteSession,
+          });
+        });
+      } finally {
+        await deleteSession.endSession();
+      }
+
+      if (deleteResult.deletedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Vehicle not found",
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Vehicle deleted successfully",
+      });
+    } catch (error) {
+      if (error.statusCode) {
+        return res.status(error.statusCode).json({
+          success: false,
+          message: error.message,
+        });
+      }
+      console.error("Delete vehicle error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to delete vehicle",
+      });
+    }
+  },
+    );
     // Escape special regex characters
     const escapeRegex = (value) => {
       return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1154,6 +1433,271 @@ async function run() {
       }
     });
 
+    app.get(
+      "/api/v1/vehicles/my-vehicles",
+      requireAuth,
+      requireRole("owner", "admin"),
+      async (req, res, next) => {
+        try {
+          const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+          const limit = Math.min(
+            50,
+            Math.max(1, Number.parseInt(req.query.limit, 10) || 10),
+          );
+          const filter = {};
+          if (req.user.role === "owner") {
+            filter.ownerId = req.user.sub;
+          }
+          if (
+            req.query.status &&
+            ["approved", "pending", "rejected"].includes(req.query.status)
+          ) {
+            filter.status = req.query.status;
+          }
+
+          const projection = {
+            registrationNumber: 0,
+            ownerId: 0,
+          };
+          const [vehicles, total] = await Promise.all([
+            vehicleCollection
+              .find(filter, { projection })
+              .sort({ createdAt: -1, _id: -1 })
+              .skip((page - 1) * limit)
+              .limit(limit)
+              .toArray(),
+            vehicleCollection.countDocuments(filter),
+          ]);
+
+          return res.status(200).json({
+            success: true,
+            message: "My vehicles retrieved successfully",
+            data: {
+              vehicles,
+              pagination: {
+                page,
+                limit,
+                total,
+                totalPages: Math.ceil(total / limit),
+              },
+            },
+          });
+        } catch (error) {
+          next(error);
+        }
+      },
+    );
+
+    app.get(
+      "/api/v1/owner/dashboard",
+      requireAuth,
+      requireRole("owner"),
+      async (req, res) => {
+        try {
+          const ownerVehicleIds = await vehicleCollection
+            .find(
+              { ownerId: req.user.sub },
+              { projection: { _id: 1 } },
+            )
+            .map((vehicle) => vehicle._id)
+            .toArray();
+
+          const now = new Date();
+          const firstMonth = new Date(
+            Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1),
+          );
+          const nextMonth = new Date(
+            Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1),
+          );
+
+          const monthlyPerformance = Array.from({ length: 6 }, (_, index) => {
+            const date = new Date(
+              Date.UTC(
+                firstMonth.getUTCFullYear(),
+                firstMonth.getUTCMonth() + index,
+                1,
+              ),
+            );
+            const year = date.getUTCFullYear();
+            const monthNumber = date.getUTCMonth() + 1;
+            const monthName = date.toLocaleString("en-US", {
+              month: "short",
+              timeZone: "UTC",
+            });
+            return {
+              key: `${year}-${String(monthNumber).padStart(2, "0")}`,
+              month: `${monthName} '${String(year).slice(-2)}`,
+              year,
+              monthNumber,
+              bookings: 0,
+              earnings: 0,
+            };
+          });
+
+          let summary = {
+            totalBookings: 0,
+            pendingBookings: 0,
+            totalEarnings: 0,
+            grossEarnings: 0,
+          };
+
+          if (ownerVehicleIds.length > 0) {
+            const refundedAmount = {
+              $cond: [
+                { $eq: ["$refund.status", "succeeded"] },
+                { $ifNull: ["$refund.amount", 0] },
+                0,
+              ],
+            };
+            const grossAmount = { $ifNull: ["$totalAmount", 0] };
+            const netAmount = { $subtract: [grossAmount, refundedAmount] };
+            const successfulPayment = {
+              $in: [
+                "$paymentStatus",
+                ["paid", "partially_refunded", "refunded"],
+              ],
+            };
+            const earningPayment = {
+              $in: ["$paymentStatus", ["paid", "partially_refunded"]],
+            };
+            const safeNetAmount = {
+              $cond: [{ $gt: [netAmount, 0] }, netAmount, 0],
+            };
+
+            const [aggregation] = await bookingCollection
+              .aggregate([
+                { $match: { vehicleId: { $in: ownerVehicleIds } } },
+                {
+                  $facet: {
+                    summary: [
+                      {
+                        $group: {
+                          _id: null,
+                          totalBookings: { $sum: 1 },
+                          pendingBookings: {
+                            $sum: {
+                              $cond: [
+                                {
+                                  $and: [
+                                    {
+                                      $eq: [
+                                        "$status",
+                                        "pending_owner_approval",
+                                      ],
+                                    },
+                                    { $eq: ["$paymentStatus", "paid"] },
+                                  ],
+                                },
+                                1,
+                                0,
+                              ],
+                            },
+                          },
+                          grossEarnings: {
+                            $sum: {
+                              $cond: [successfulPayment, grossAmount, 0],
+                            },
+                          },
+                          totalEarnings: {
+                            $sum: {
+                              $cond: [
+                                earningPayment,
+                                safeNetAmount,
+                                0,
+                              ],
+                            },
+                          },
+                        },
+                      },
+                    ],
+                    monthlyBookings: [
+                      {
+                        $match: {
+                          createdAt: { $gte: firstMonth, $lt: nextMonth },
+                        },
+                      },
+                      {
+                        $group: {
+                          _id: {
+                            year: { $year: "$createdAt" },
+                            month: { $month: "$createdAt" },
+                          },
+                          bookings: { $sum: 1 },
+                        },
+                      },
+                    ],
+                    monthlyEarnings: [
+                      {
+                        $match: {
+                          paidAt: { $gte: firstMonth, $lt: nextMonth },
+                          paymentStatus: {
+                            $in: ["paid", "partially_refunded"],
+                          },
+                        },
+                      },
+                      {
+                        $group: {
+                          _id: {
+                            year: { $year: "$paidAt" },
+                            month: { $month: "$paidAt" },
+                          },
+                          earnings: {
+                            $sum: safeNetAmount,
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              ])
+              .toArray();
+
+            summary = aggregation?.summary?.[0] || summary;
+            const monthMap = new Map(
+              monthlyPerformance.map((month) => [month.key, month]),
+            );
+            for (const item of aggregation?.monthlyBookings || []) {
+              const key = `${item._id.year}-${String(item._id.month).padStart(2, "0")}`;
+              const month = monthMap.get(key);
+              if (month) month.bookings = item.bookings;
+            }
+            for (const item of aggregation?.monthlyEarnings || []) {
+              const key = `${item._id.year}-${String(item._id.month).padStart(2, "0")}`;
+              const month = monthMap.get(key);
+              if (month) month.earnings = item.earnings;
+            }
+          }
+
+          return res.status(200).json({
+            success: true,
+            data: {
+              metrics: {
+                totalVehicles: ownerVehicleIds.length,
+                totalBookings: summary.totalBookings,
+                pendingBookings: summary.pendingBookings,
+                totalEarnings: summary.totalEarnings,
+                grossEarnings: summary.grossEarnings,
+              },
+              monthlyPerformance: monthlyPerformance.map(
+                ({ key, month, bookings, earnings }) => ({
+                  key,
+                  month,
+                  bookings,
+                  earnings,
+                }),
+              ),
+            },
+          });
+        } catch (error) {
+          console.error("Owner dashboard aggregation failed:", error);
+          return res.status(500).json({
+            success: false,
+            message: "Failed to load owner dashboard data",
+          });
+        }
+      },
+    );
+
     app.get("/api/v1/vehicles/:id", requireAuth, async (req, res, next) => {
       try {
         const { id } = req.params;
@@ -1166,27 +1710,30 @@ async function run() {
           });
         }
 
-        // Find vehicle
         const vehicle = await vehicleCollection.findOne(
-          {
-            _id: new ObjectId(id),
-            status: "approved",
-          },
-          {
-            projection: {
-              registrationNumber: 0,
-              ownerId: 0,
-            },
-          },
+          { _id: new ObjectId(id) },
         );
 
-        // Vehicle not found or not approved
         if (!vehicle) {
           return res.status(404).json({
             success: false,
             message: "Vehicle not found",
           });
         }
+
+        const isOwner = vehicle.ownerId === req.user.sub;
+        const isAdmin = req.user.role === "admin";
+        if (vehicle.status !== "approved" && !isOwner && !isAdmin) {
+          return res.status(404).json({
+            success: false,
+            message: "Vehicle not found",
+          });
+        }
+
+        if (!isOwner && !isAdmin) {
+          delete vehicle.registrationNumber;
+        }
+        delete vehicle.ownerId;
 
         return res.status(200).json({
           success: true,
@@ -1416,10 +1963,7 @@ async function run() {
                         {
                           $match: {
                             $expr: {
-                              $eq: [
-                                { $toString: "$_id" },
-                                "$$customerId",
-                              ],
+                              $eq: [{ $toString: "$_id" }, "$$customerId"],
                             },
                           },
                         },
@@ -1746,10 +2290,7 @@ async function run() {
             { _id: booking.vehicleId },
             { projection: { ownerId: 1 } },
           );
-          if (
-            req.user.role === "owner" &&
-            vehicle?.ownerId !== req.user.sub
-          ) {
+          if (req.user.role === "owner" && vehicle?.ownerId !== req.user.sub) {
             return res.status(403).json({
               success: false,
               message: "You cannot manage this booking",
@@ -1845,16 +2386,13 @@ async function run() {
                   { stripeSessionId: null },
                 ];
               }
-              const result = await bookingCollection.updateOne(
-                rejectFilter,
-                {
-                  $set: {
-                    status: "rejected",
-                    holdExpiresAt: new Date(),
-                    updatedAt: new Date(),
-                  },
+              const result = await bookingCollection.updateOne(rejectFilter, {
+                $set: {
+                  status: "rejected",
+                  holdExpiresAt: new Date(),
+                  updatedAt: new Date(),
                 },
-              );
+              });
               if (result.matchedCount !== 1) {
                 return res.status(409).json({
                   success: false,
@@ -2010,8 +2548,7 @@ async function run() {
 
           const previousAttempt = Number(booking.refund?.attempt) || 0;
           const newAttempt =
-            booking.refund?.status === "failed" &&
-            booking.refund.stripeRefundId
+            booking.refund?.status === "failed" && booking.refund.stripeRefundId
               ? previousAttempt + 1
               : Math.max(1, previousAttempt);
           const now = new Date();
@@ -2261,257 +2798,261 @@ async function run() {
       }
     });
 
-    app.post("/api/v1/payments/checkout-session", requireAuth, async (req, res) => {
-      try {
-        if (!process.env.CLIENT_URL) {
-          console.error("CLIENT_URL is not configured");
-          return res.status(500).json({
-            success: false,
-            message: "Checkout is not configured",
-          });
-        }
-
-        let clientOrigin;
+    app.post(
+      "/api/v1/payments/checkout-session",
+      requireAuth,
+      async (req, res) => {
         try {
-          const clientUrl = new URL(process.env.CLIENT_URL);
-          if (
-            !["http:", "https:"].includes(clientUrl.protocol) ||
-            clientUrl.username ||
-            clientUrl.password
-          ) {
-            throw new Error("Invalid client URL");
+          if (!process.env.CLIENT_URL) {
+            console.error("CLIENT_URL is not configured");
+            return res.status(500).json({
+              success: false,
+              message: "Checkout is not configured",
+            });
           }
-          clientOrigin = clientUrl.origin;
-        } catch {
-          console.error("CLIENT_URL is invalid");
-          return res.status(500).json({
-            success: false,
-            message: "Checkout is not configured",
+
+          let clientOrigin;
+          try {
+            const clientUrl = new URL(process.env.CLIENT_URL);
+            if (
+              !["http:", "https:"].includes(clientUrl.protocol) ||
+              clientUrl.username ||
+              clientUrl.password
+            ) {
+              throw new Error("Invalid client URL");
+            }
+            clientOrigin = clientUrl.origin;
+          } catch {
+            console.error("CLIENT_URL is invalid");
+            return res.status(500).json({
+              success: false,
+              message: "Checkout is not configured",
+            });
+          }
+
+          const { bookingId } = req.body;
+          if (!ObjectId.isValid(bookingId)) {
+            return res.status(400).json({
+              success: false,
+              message: "A valid bookingId is required",
+            });
+          }
+
+          const bookingObjectId = new ObjectId(bookingId);
+          const booking = await bookingCollection.findOne({
+            _id: bookingObjectId,
           });
-        }
 
-        const { bookingId } = req.body;
-        if (!ObjectId.isValid(bookingId)) {
-          return res.status(400).json({
-            success: false,
-            message: "A valid bookingId is required",
+          if (!booking) {
+            return res.status(404).json({
+              success: false,
+              message: "Booking not found",
+            });
+          }
+
+          if (booking.customerId !== req.user.sub) {
+            return res.status(403).json({
+              success: false,
+              message: "You cannot pay for this booking",
+            });
+          }
+
+          if (
+            booking.status !== "pending_payment" ||
+            booking.paymentStatus !== "unpaid"
+          ) {
+            return res.status(409).json({
+              success: false,
+              message: "This booking is no longer awaiting payment",
+            });
+          }
+
+          const now = new Date();
+          const holdExpiresAt = new Date(booking.holdExpiresAt);
+          if (
+            Number.isNaN(holdExpiresAt.getTime()) ||
+            holdExpiresAt.getTime() <= now.getTime()
+          ) {
+            return res.status(409).json({
+              success: false,
+              message:
+                "The booking hold has expired. Please create a new booking.",
+            });
+          }
+
+          if (booking.stripeSessionId) {
+            const existingSession = await stripe.checkout.sessions.retrieve(
+              booking.stripeSessionId,
+            );
+
+            if (
+              existingSession.status === "open" &&
+              existingSession.expires_at * 1000 > now.getTime() &&
+              existingSession.url
+            ) {
+              return res.status(200).json({
+                success: true,
+                data: {
+                  sessionId: existingSession.id,
+                  url: existingSession.url,
+                  expiresAt: new Date(existingSession.expires_at * 1000),
+                },
+              });
+            }
+
+            if (existingSession.status === "expired") {
+              await bookingCollection.updateOne(
+                {
+                  _id: bookingObjectId,
+                  customerId: req.user.sub,
+                  status: "pending_payment",
+                  stripeSessionId: existingSession.id,
+                },
+                {
+                  $set: {
+                    status: "expired",
+                    holdExpiresAt: new Date(),
+                    updatedAt: new Date(),
+                  },
+                },
+              );
+            }
+
+            return res.status(409).json({
+              success: false,
+              message: "This checkout session is no longer available",
+            });
+          }
+
+          const vehicle = await vehicleCollection.findOne({
+            _id: booking.vehicleId,
+            status: "approved",
           });
-        }
+          if (!vehicle) {
+            return res.status(409).json({
+              success: false,
+              message: "This vehicle is no longer available for booking",
+            });
+          }
 
-        const bookingObjectId = new ObjectId(bookingId);
-        const booking = await bookingCollection.findOne({
-          _id: bookingObjectId,
-        });
+          const amount = toStripeMinorUnits(booking.totalAmount);
+          const currency =
+            typeof booking.currency === "string"
+              ? booking.currency.toLowerCase()
+              : "";
+          const vehicleName = [vehicle.brand, vehicle.model]
+            .filter((part) => typeof part === "string" && part.trim())
+            .join(" ");
 
-        if (!booking) {
-          return res.status(404).json({
-            success: false,
-            message: "Booking not found",
-          });
-        }
+          if (amount === null || !/^[a-z]{3}$/.test(currency) || !vehicleName) {
+            return res.status(409).json({
+              success: false,
+              message: "The booking does not contain valid payment details",
+            });
+          }
 
-        if (booking.customerId !== req.user.sub) {
-          return res.status(403).json({
-            success: false,
-            message: "You cannot pay for this booking",
-          });
-        }
-
-        if (
-          booking.status !== "pending_payment" ||
-          booking.paymentStatus !== "unpaid"
-        ) {
-          return res.status(409).json({
-            success: false,
-            message: "This booking is no longer awaiting payment",
-          });
-        }
-
-        const now = new Date();
-        const holdExpiresAt = new Date(booking.holdExpiresAt);
-        if (
-          Number.isNaN(holdExpiresAt.getTime()) ||
-          holdExpiresAt.getTime() <= now.getTime()
-        ) {
-          return res.status(409).json({
-            success: false,
-            message: "The booking hold has expired. Please create a new booking.",
-          });
-        }
-
-        if (booking.stripeSessionId) {
-          const existingSession = await stripe.checkout.sessions.retrieve(
-            booking.stripeSessionId,
+          const expiresAt = Math.ceil(Date.now() / 1000) + 30 * 60;
+          const checkoutSession = await stripe.checkout.sessions.create(
+            {
+              mode: "payment",
+              client_reference_id: bookingObjectId.toString(),
+              metadata: {
+                bookingId: bookingObjectId.toString(),
+                customerId: req.user.sub,
+              },
+              line_items: [
+                {
+                  price_data: {
+                    currency,
+                    unit_amount: amount,
+                    product_data: { name: vehicleName },
+                  },
+                  quantity: 1,
+                },
+              ],
+              success_url: `${clientOrigin}/booking/success?bookingId=${bookingObjectId}`,
+              cancel_url: `${clientOrigin}/vehicles/${booking.vehicleId}?checkout=cancelled`,
+              expires_at: expiresAt,
+            },
+            {
+              idempotencyKey: `booking-checkout-${bookingObjectId}-${new Date(
+                booking.createdAt,
+              ).getTime()}`,
+            },
           );
 
-          if (
-            existingSession.status === "open" &&
-            existingSession.expires_at * 1000 > now.getTime() &&
-            existingSession.url
-          ) {
-            return res.status(200).json({
-              success: true,
-              data: {
-                sessionId: existingSession.id,
-                url: existingSession.url,
-                expiresAt: new Date(existingSession.expires_at * 1000),
-              },
-            });
-          }
-
-          if (existingSession.status === "expired") {
-            await bookingCollection.updateOne(
-              {
-                _id: bookingObjectId,
-                customerId: req.user.sub,
-                status: "pending_payment",
-                stripeSessionId: existingSession.id,
-              },
-              {
-                $set: {
-                  status: "expired",
-                  holdExpiresAt: new Date(),
-                  updatedAt: new Date(),
-                },
-              },
-            );
-          }
-
-          return res.status(409).json({
-            success: false,
-            message: "This checkout session is no longer available",
-          });
-        }
-
-        const vehicle = await vehicleCollection.findOne({
-          _id: booking.vehicleId,
-          status: "approved",
-        });
-        if (!vehicle) {
-          return res.status(409).json({
-            success: false,
-            message: "This vehicle is no longer available for booking",
-          });
-        }
-
-        const amount = toStripeMinorUnits(booking.totalAmount);
-        const currency =
-          typeof booking.currency === "string"
-            ? booking.currency.toLowerCase()
-            : "";
-        const vehicleName = [vehicle.brand, vehicle.model]
-          .filter((part) => typeof part === "string" && part.trim())
-          .join(" ");
-
-        if (
-          amount === null ||
-          !/^[a-z]{3}$/.test(currency) ||
-          !vehicleName
-        ) {
-          return res.status(409).json({
-            success: false,
-            message: "The booking does not contain valid payment details",
-          });
-        }
-
-        const expiresAt = Math.ceil(Date.now() / 1000) + 30 * 60;
-        const checkoutSession = await stripe.checkout.sessions.create(
-          {
-            mode: "payment",
-            client_reference_id: bookingObjectId.toString(),
-            metadata: {
-              bookingId: bookingObjectId.toString(),
+          const sessionExpiresAt = new Date(checkoutSession.expires_at * 1000);
+          const updateResult = await bookingCollection.updateOne(
+            {
+              _id: bookingObjectId,
               customerId: req.user.sub,
+              status: "pending_payment",
+              paymentStatus: "unpaid",
+              stripeSessionId: { $exists: false },
+              holdExpiresAt: booking.holdExpiresAt,
             },
-            line_items: [
-              {
-                price_data: {
-                  currency,
-                  unit_amount: amount,
-                  product_data: { name: vehicleName },
+            {
+              $set: {
+                stripeSessionId: checkoutSession.id,
+                holdExpiresAt: sessionExpiresAt,
+                updatedAt: new Date(),
+              },
+            },
+          );
+
+          if (updateResult.matchedCount !== 1) {
+            const latestBooking = await bookingCollection.findOne({
+              _id: bookingObjectId,
+              customerId: req.user.sub,
+            });
+
+            if (latestBooking?.stripeSessionId === checkoutSession.id) {
+              return res.status(200).json({
+                success: true,
+                data: {
+                  sessionId: checkoutSession.id,
+                  url: checkoutSession.url,
+                  expiresAt: sessionExpiresAt,
                 },
-                quantity: 1,
-              },
-            ],
-            success_url: `${clientOrigin}/booking/success?bookingId=${bookingObjectId}`,
-            cancel_url: `${clientOrigin}/vehicles/${booking.vehicleId}?checkout=cancelled`,
-            expires_at: expiresAt,
-          },
-          {
-            idempotencyKey: `booking-checkout-${bookingObjectId}-${new Date(
-              booking.createdAt,
-            ).getTime()}`,
-          },
-        );
+              });
+            }
 
-        const sessionExpiresAt = new Date(checkoutSession.expires_at * 1000);
-        const updateResult = await bookingCollection.updateOne(
-          {
-            _id: bookingObjectId,
-            customerId: req.user.sub,
-            status: "pending_payment",
-            paymentStatus: "unpaid",
-            stripeSessionId: { $exists: false },
-            holdExpiresAt: booking.holdExpiresAt,
-          },
-          {
-            $set: {
-              stripeSessionId: checkoutSession.id,
-              holdExpiresAt: sessionExpiresAt,
-              updatedAt: new Date(),
-            },
-          },
-        );
+            try {
+              if (checkoutSession.status === "open") {
+                await stripe.checkout.sessions.expire(checkoutSession.id);
+              }
+            } catch (error) {
+              console.error(
+                "Unable to expire an unlinked Checkout Session:",
+                error,
+              );
+            }
 
-        if (updateResult.matchedCount !== 1) {
-          const latestBooking = await bookingCollection.findOne({
-            _id: bookingObjectId,
-            customerId: req.user.sub,
-          });
-
-          if (latestBooking?.stripeSessionId === checkoutSession.id) {
-            return res.status(200).json({
-              success: true,
-              data: {
-                sessionId: checkoutSession.id,
-                url: checkoutSession.url,
-                expiresAt: sessionExpiresAt,
-              },
+            return res.status(409).json({
+              success: false,
+              message: "The booking changed before checkout could be started",
             });
           }
 
-          try {
-            if (checkoutSession.status === "open") {
-              await stripe.checkout.sessions.expire(checkoutSession.id);
-            }
-          } catch (error) {
-            console.error("Unable to expire an unlinked Checkout Session:", error);
-          }
-
-          return res.status(409).json({
+          return res.status(201).json({
+            success: true,
+            data: {
+              sessionId: checkoutSession.id,
+              url: checkoutSession.url,
+              expiresAt: sessionExpiresAt,
+            },
+          });
+        } catch (error) {
+          console.error("Create checkout session error:", error);
+          return res.status(error.statusCode || 502).json({
             success: false,
-            message: "The booking changed before checkout could be started",
+            message: error.statusCode
+              ? error.message
+              : "Unable to start secure checkout. Please try again.",
           });
         }
-
-        return res.status(201).json({
-          success: true,
-          data: {
-            sessionId: checkoutSession.id,
-            url: checkoutSession.url,
-            expiresAt: sessionExpiresAt,
-          },
-        });
-      } catch (error) {
-        console.error("Create checkout session error:", error);
-        return res.status(error.statusCode || 502).json({
-          success: false,
-          message: error.statusCode
-            ? error.message
-            : "Unable to start secure checkout. Please try again.",
-        });
-      }
-    });
+      },
+    );
 
     app.use((error, req, res, next) => {
       if (res.headersSent) {
@@ -2529,7 +3070,9 @@ async function run() {
       return res.status(statusCode).json({
         success: false,
         message:
-          statusCode < 500 ? error.message : "An unexpected server error occurred",
+          statusCode < 500
+            ? error.message
+            : "An unexpected server error occurred",
         ...(error.errors ? { errors: error.errors } : {}),
       });
     });
