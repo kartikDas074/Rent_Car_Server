@@ -1,5 +1,6 @@
 const express = require("express");
 const dotenv = require("dotenv");
+const helmet = require("helmet");
 const { createRemoteJWKSet, jwtVerify } = require("jose-cjs");
 const cors = require("cors");
 const { z } = require("zod");
@@ -7,20 +8,173 @@ const { z } = require("zod");
 const { MongoClient, ServerApiVersion, ObjectId } = require("mongodb");
 
 dotenv.config();
-const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
+
+let stripeInstance = null;
+const getStripe = () => {
+  const key = (process.env.STRIPE_SECRET_KEY || "").trim();
+  if (!key) {
+    throw new ApiError(500, "STRIPE_SECRET_KEY is not configured");
+  }
+  if (!stripeInstance) {
+    stripeInstance = require("stripe")(key);
+  }
+  return stripeInstance;
+};
+
+// Keep a lazy proxy so existing `stripe.*` calls work safely on Vercel cold starts
+// and do not crash module import if STRIPE_SECRET_KEY is missing during checks.
+const stripe = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      const instance = getStripe();
+      const value = instance[prop];
+      return typeof value === "function" ? value.bind(instance) : value;
+    },
+  },
+);
+
 const app = express();
-const PORT = process.env.PORT;
+const PORT = process.env.PORT || 5000;
 
-// Middleware....................................................
-app.use(cors());
+app.disable("x-powered-by");
 
-//Authentication Validation************
+// Utils.........................................................
+class ApiError extends Error {
+  constructor(statusCode, message, errors = null) {
+    super(message);
 
-const issuer = new URL(process.env.BETTER_AUTH_URL).origin;
+    this.name = "ApiError";
+    this.statusCode = statusCode;
+    this.errors = errors;
 
-const jwks = createRemoteJWKSet(new URL("/api/auth/jwks", issuer));
+    Error.captureStackTrace(this, this.constructor);
+  }
+}
+
+// Security & CORS Middleware....................................
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+  }),
+);
+
+const normalizeOrigin = (value) => {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return null;
+  }
+};
+
+const getAllowedOrigins = () => {
+  const origins = new Set();
+  const candidates = [
+    process.env.CLIENT_URL,
+    process.env.BETTER_AUTH_URL,
+    ...(process.env.CORS_ORIGINS || "").split(","),
+  ];
+  for (const candidate of candidates) {
+    const origin = normalizeOrigin(candidate);
+    if (origin) origins.add(origin);
+  }
+  if (process.env.NODE_ENV !== "production") {
+    origins.add("http://localhost:3000");
+    origins.add("http://127.0.0.1:3000");
+  }
+  return origins;
+};
+
+const allowedOrigins = getAllowedOrigins();
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Allow server-to-server requests (Stripe webhooks, health checks, curl)
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.has(origin)) return callback(null, true);
+      return callback(new ApiError(403, "Origin is not allowed by CORS policy"));
+    },
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "stripe-signature"],
+  }),
+);
+
+// MongoDB Serverless-Safe Connection Cache......................
+let client = null;
+let connectPromise = null;
+let DB = null;
+let vehicleCollection = null;
+let userCollection = null;
+let bookingCollection = null;
+
+const getDatabaseName = () => {
+  const dbName = (process.env.DATABASE || "").trim();
+  if (!dbName) {
+    throw new ApiError(500, "DATABASE environment variable is not configured");
+  }
+  return dbName;
+};
+
+const ensureDbConnection = async () => {
+  if (DB && vehicleCollection && userCollection && bookingCollection) {
+    return DB;
+  }
+
+  if (!connectPromise) {
+    connectPromise = (async () => {
+      const uri = (process.env.MONGODB_URI || "").trim();
+      if (!uri) {
+        throw new ApiError(
+          500,
+          "MONGODB_URI environment variable is not configured",
+        );
+      }
+      const dbName = getDatabaseName();
+
+      if (!client) {
+        client = new MongoClient(uri, {
+          serverApi: {
+            version: ServerApiVersion.v1,
+            strict: true,
+            deprecationErrors: true,
+          },
+          maxPoolSize: 10,
+        });
+      }
+
+      await client.connect();
+      const db = client.db(dbName);
+      DB = db;
+      vehicleCollection = db.collection("vehicle");
+      userCollection = db.collection("user");
+      bookingCollection = db.collection("booking");
+      return db;
+    })().catch((error) => {
+      // Reset cached promise so subsequent requests can retry transient failures.
+      connectPromise = null;
+      throw error;
+    });
+  }
+
+  return connectPromise;
+};
+
+// Authentication Validation.....................................
+const issuer = normalizeOrigin(process.env.BETTER_AUTH_URL);
+const jwks = issuer
+  ? createRemoteJWKSet(new URL("/api/auth/jwks", issuer))
+  : null;
 
 const requireAuth = async (req, res, next) => {
+  if (!issuer || !jwks) {
+    return next(new ApiError(500, "Authentication issuer is not configured"));
+  }
+
   const authorization = req.headers.authorization;
 
   if (!authorization) {
@@ -49,8 +203,8 @@ const requireAuth = async (req, res, next) => {
   }
 
   try {
-    const user = await client
-      .db(process.env.DATABASE)
+    const db = await ensureDbConnection();
+    const user = await db
       .collection("user")
       .findOne(
         { _id: new ObjectId(payload.sub) },
@@ -65,6 +219,9 @@ const requireAuth = async (req, res, next) => {
       );
 
     if (!user) {
+      console.warn("[Auth] Token subject not found in user collection", {
+        database: getDatabaseName(),
+      });
       return next(new ApiError(401, "Authentication account no longer exists"));
     }
     if (user.role === "blocked") {
@@ -86,7 +243,7 @@ const requireAuth = async (req, res, next) => {
   }
 };
 
-//role verification********************************
+// Role Verification.............................................
 const requireRole = (...roles) => {
   return (req, res, next) => {
     if (!req.user) {
@@ -103,10 +260,10 @@ const requireRole = (...roles) => {
   };
 };
 
-//Zod Validation *************************************
+// Zod Validation................................................
 const { vehicleSchema } = require("./vehicle.schema");
 
-//Date Parse *****************************************
+// Date Parse....................................................
 const isValidDateOnly = (value) => {
   if (typeof value !== "string") return false;
 
@@ -136,43 +293,34 @@ const toStripeMinorUnits = (amount) => {
   return Number.isSafeInteger(minorUnits) ? minorUnits : null;
 };
 
-// Routes------------------------------------
+// Health & Root Routes..........................................
 app.get("/", (req, res) => {
-  res.send("Hello World!");
+  res.status(200).json({
+    success: true,
+    message: "RideNest API is running",
+  });
 });
 
-const uri = process.env.MONGODB_URI;
-
-// Create a MongoClient with a MongoClientOptions object to set the Stable API version
-const client = new MongoClient(uri, {
-  serverApi: {
-    version: ServerApiVersion.v1,
-    strict: true,
-    deprecationErrors: true,
-  },
+app.get(["/health", "/api/v1/health"], (req, res) => {
+  res.status(200).json({
+    success: true,
+    status: "ok",
+    timestamp: new Date().toISOString(),
+  });
 });
 
-////Utils
-class ApiError extends Error {
-  constructor(statusCode, message, errors = null) {
-    super(message);
-
-    this.name = "ApiError";
-    this.statusCode = statusCode;
-    this.errors = errors;
-
-    Error.captureStackTrace(this, this.constructor);
-  }
-}
-
-async function run() {
+// Ensure MongoDB connection before all /api/v1 routes (without reading req body)
+app.use("/api/v1", async (req, res, next) => {
   try {
-    const DB = await client.db(process.env.DATABASE);
-    const vehicleCollection = DB.collection("vehicle");
-    const userCollection = DB.collection("user");
-    const bookingCollection = DB.collection("booking");
+    await ensureDbConnection();
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+});
 
-    const checkoutSessionMatchesBooking = (booking, session) => {
+// Route helpers registered synchronously for Vercel serverless compatibility.
+const checkoutSessionMatchesBooking = (booking, session) => {
       const bookingId = booking._id.toString();
       const expectedAmount = toStripeMinorUnits(booking.totalAmount);
 
@@ -487,7 +635,8 @@ async function run() {
       async (req, res) => {
         console.info("[Stripe webhook] Request received");
 
-        if (!process.env.STRIPE_WEBHOOK_SECRET) {
+        const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || "").trim();
+        if (!webhookSecret) {
           console.error("Stripe webhook secret is not configured");
           return res.status(500).json({ received: false });
         }
@@ -502,7 +651,7 @@ async function run() {
           event = stripe.webhooks.constructEvent(
             req.body,
             req.headers["stripe-signature"],
-            process.env.STRIPE_WEBHOOK_SECRET,
+            webhookSecret,
           );
         } catch (error) {
           console.error(
@@ -910,7 +1059,7 @@ async function run() {
       },
     );
 
-    app.use(express.json());
+    app.use(express.json({ limit: "1mb" }));
 
     // ------------------------------Vehicle  api---------------------------------------------------
 
@@ -1301,33 +1450,35 @@ async function run() {
           status: "approved",
         };
 
-        if (vehicleType && ["car", "bike"].includes(vehicleType)) {
+        if (typeof vehicleType === "string" && ["car", "bike"].includes(vehicleType)) {
           filter.vehicleType = vehicleType;
         }
 
-        if (brand) {
+        if (typeof brand === "string" && brand.trim()) {
           filter.brand = {
             $regex: `^${escapeRegex(brand.trim())}$`,
             $options: "i",
           };
         }
 
-        if (fuelType) {
+        const allowedFuelTypes = ["petrol", "diesel", "hybrid", "electric"];
+        if (typeof fuelType === "string" && allowedFuelTypes.includes(fuelType)) {
           filter.fuelType = fuelType;
         }
 
-        if (transmission) {
+        const allowedTransmissions = ["automatic", "manual"];
+        if (typeof transmission === "string" && allowedTransmissions.includes(transmission)) {
           filter.transmission = transmission;
         }
 
-        if (city) {
+        if (typeof city === "string" && city.trim()) {
           filter["location.city"] = {
             $regex: escapeRegex(city.trim()),
             $options: "i",
           };
         }
 
-        if (area) {
+        if (typeof area === "string" && area.trim()) {
           filter["location.area"] = {
             $regex: escapeRegex(area.trim()),
             $options: "i",
@@ -1382,7 +1533,7 @@ async function run() {
         }
 
         // Search across brand, model and description
-        if (search && search.trim()) {
+        if (typeof search === "string" && search.trim()) {
           const searchRegex = {
             $regex: escapeRegex(search.trim()),
             $options: "i",
@@ -4494,7 +4645,8 @@ async function run() {
       requireAuth,
       async (req, res) => {
         try {
-          if (!process.env.CLIENT_URL) {
+          const rawClientUrl = (process.env.CLIENT_URL || "").trim();
+          if (!rawClientUrl) {
             console.error("CLIENT_URL is not configured");
             return res.status(500).json({
               success: false,
@@ -4504,7 +4656,7 @@ async function run() {
 
           let clientOrigin;
           try {
-            const clientUrl = new URL(process.env.CLIENT_URL);
+            const clientUrl = new URL(rawClientUrl);
             if (
               !["http:", "https:"].includes(clientUrl.protocol) ||
               clientUrl.username ||
@@ -4745,39 +4897,74 @@ async function run() {
       },
     );
 
-    app.use((error, req, res, next) => {
-      if (res.headersSent) {
-        return next(error);
-      }
+// 404 Handler (Express 5 compatible)...........................
+app.use((req, res) => {
+  return res.status(404).json({
+    success: false,
+    message: "Route not found",
+  });
+});
 
-      const statusCode =
-        Number.isInteger(error.statusCode) && error.statusCode >= 400
-          ? error.statusCode
-          : 500;
-      if (statusCode >= 500) {
-        console.error("Unhandled API error:", error);
-      }
+// Global Error Handler.........................................
+app.use((error, req, res, next) => {
+  if (res.headersSent) {
+    return next(error);
+  }
 
-      return res.status(statusCode).json({
-        success: false,
-        message:
-          statusCode < 500
-            ? error.message
-            : "An unexpected server error occurred",
-        ...(error.errors ? { errors: error.errors } : {}),
-      });
+  // Handle malformed JSON request bodies cleanly
+  if (error?.type === "entity.parse.failed") {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid JSON payload",
     });
+  }
 
+  const statusCode =
+    Number.isInteger(error.statusCode) && error.statusCode >= 400
+      ? error.statusCode
+      : 500;
+  if (statusCode >= 500) {
+    console.error("Unhandled API error:", error);
+  }
+
+  return res.status(statusCode).json({
+    success: false,
+    message:
+      statusCode < 500 ? error.message : "An unexpected server error occurred",
+    ...(error.errors ? { errors: error.errors } : {}),
+  });
+});
+
+// Start HTTP server only when executed directly (local development).
+// On Vercel serverless, the exported Express app is invoked per request.
+const startServer = async () => {
+  try {
+    await ensureDbConnection();
     await client.db("admin").command({ ping: 1 });
     console.log(
       "Pinged your deployment. You successfully connected to MongoDB!",
     );
+    if (!issuer) {
+      console.warn(
+        "Warning: BETTER_AUTH_URL is not configured or invalid. Protected routes will fail until it is set.",
+      );
+    }
+    if (!(process.env.CLIENT_URL || "").trim()) {
+      console.warn(
+        "Warning: CLIENT_URL is not configured. CORS and Stripe checkout redirect URLs require it.",
+      );
+    }
     app.listen(PORT, () => {
       console.log(`Server running on port ${PORT}`);
     });
-  } finally {
-    // Ensures that the client will close when you finish/error
-    //await client.close();
+  } catch (error) {
+    console.error("Failed to start server:", error.message);
+    process.exit(1);
   }
+};
+
+if (require.main === module) {
+  startServer();
 }
-run().catch(console.dir);
+
+module.exports = app;
